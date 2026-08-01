@@ -2,6 +2,7 @@
 
 Partial Rust translation of [`fast_matrix_market`](https://github.com/alugowski/fast_matrix_market), commit `b6172c96ef73d16b2c10917373bacec1a7583a31`
 
+* 2026-08-01: CI added
 * 2026-05-10: Ready for testing, speed on par with the original. But be vigilant to early translation bugs
 
 
@@ -64,11 +65,23 @@ This blurb might be out of date. Go to [this page](https://github.com/henriksson
 
 ## Benchmarks
 
+Original benchmark baseline: the checked-in C++ `fast_matrix_market` snapshot is
+commit `b6172c96ef73` (`git describe`: `v1.7.6-5-gb6172c9`).
+
 Benchmarked on 2026-07-07 against the checked-in original C++ `fast_matrix_market` snapshot with:
 
 ```sh
 bash tools/run_threaded_benchmarks.sh
 ```
+
+Latest rustification roll-up rerun: 2026-07-14 at Rust repo commit
+`73b1f381cac5131fda77730632a3e85fe91fbd99`, using the same command and
+fixture list after creating the repo-local `.tmp` scratch directory expected by
+the script. All 34 Rust/C++ paired rows reported matching checksums. The
+roll-up in `pres_rustification/benchmarks/fast_matrix_market-rs.tsv` uses C++
+time divided by Rust time and reports mean speedup 1.41x plus mean Rust/C++ RSS
+ratio 0.64; the table below prints Rust/C++ time ratio, so lower is better
+there.
 
 Environment: Linux 6.8.0-58-generic x86_64, Intel Xeon Gold 6138, 40 logical CPUs, `rustc 1.92.0`, `g++ 11.4.0`. Each case reads the same fixture 5 times. Ratios are Rust divided by C++, so lower is better for both time and RSS. Peak RSS is measured with `/usr/bin/time -f %M`.
 
