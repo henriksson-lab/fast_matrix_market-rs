@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![allow(
     dead_code,
     unused_imports,
@@ -16,12 +17,48 @@
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Placeholder;
 
+/// Conversions and allocations sized by untrusted input, failing with an error instead of aborting.
+mod limits {
+    use super::fast_matrix_market::{invalid_mm, invalid_mm_line_54};
+
+    fn too_large() -> invalid_mm {
+        invalid_mm_line_54("Matrix dimensions are too large.".to_string())
+    }
+
+    pub fn to_len(count: i64) -> Result<usize, invalid_mm> {
+        usize::try_from(count).map_err(|_| too_large())
+    }
+
+    /// Number of elements in a dense `nrows` by `ncols` matrix.
+    pub fn dense_len(nrows: i64, ncols: i64) -> Result<usize, invalid_mm> {
+        if nrows < 0 || ncols < 0 {
+            return Err(too_large());
+        }
+        to_len(nrows.checked_mul(ncols).ok_or_else(too_large)?)
+    }
+
+    pub fn vec_with_capacity<T>(len: usize) -> Result<Vec<T>, invalid_mm> {
+        let mut ret = Vec::new();
+        ret.try_reserve_exact(len).map_err(|_| too_large())?;
+        Ok(ret)
+    }
+
+    /// Fallible `vec![value; len]`. Probes the allocation first instead of filling the reserved
+    /// memory, because `vec!` gets lazily zeroed pages from the allocator.
+    pub fn filled_vec<T: Clone>(value: T, len: usize) -> Result<Vec<T>, invalid_mm> {
+        drop(std::hint::black_box(vec_with_capacity::<T>(len)?));
+        Ok(vec![value; len])
+    }
+}
+
 pub mod app_array {
     use super::app_triplet::triplet_value_type;
     use super::chunking;
     use super::fast_matrix_market;
     use super::formatters;
     use super::header;
+    use super::limits;
+    use super::parse_handlers::dense_parse_value;
     use super::read_body;
     use super::types::{
         field_type, format_type, matrix_market_header, object_type, read_options, storage_order,
@@ -32,7 +69,7 @@ pub mod app_array {
     use std::io::{BufRead, Write};
 
     /// Translation of `read_matrix_market_array` at `fast_matrix_market/include/fast_matrix_market/app/array.hpp:46`.
-    pub fn read_matrix_market_array_line_46<V: triplet_value_type + Default>(
+    pub fn read_matrix_market_array_line_46<V: triplet_value_type + dense_parse_value>(
         instream: &mut impl BufRead,
         header: &mut matrix_market_header,
         order: storage_order,
@@ -40,23 +77,31 @@ pub mod app_array {
     ) -> Result<Vec<V>, super::fast_matrix_market::invalid_mm> {
         header::read_header_line_166(instream, header)?;
         V::check_header_field(header.field)?;
+        read_body::validate_body_header(header)?;
+        let dense_len = limits::dense_len(header.nrows, header.ncols)?;
         if header.format == format_type::array
             && header.symmetry == symmetry_type::general
             && header.field != field_type::pattern
         {
-            let mut values = vec![V::default(); (header.nrows * header.ncols).max(0) as usize];
+            let mut values = limits::filled_vec(V::default(), dense_len)?;
             let mut row = 0i64;
             let mut col = 0i64;
             let mut file_line = header.header_line_count;
             let mut element_num = 0i64;
             loop {
                 let chunk = chunking::get_next_chunk_line_51(instream, options)
-                    .map_err(|_| fast_matrix_market::invalid_mm_line_54("I/O error".to_string()))?;
+                    .map_err(chunking::read_error)?;
                 if chunk.is_empty() {
                     break;
                 }
                 for raw_line in chunk.split_inclusive('\n') {
                     let bytes = raw_line.as_bytes();
+                    if chunking::is_line_too_long(raw_line) {
+                        return Err(fast_matrix_market::invalid_mm_line_55(
+                            chunking::LINE_TOO_LONG.to_string(),
+                            file_line + 1,
+                        ));
+                    }
                     let mut end = bytes.len();
                     while end > 0
                         && (bytes[end - 1] == b' '
@@ -76,7 +121,7 @@ pub mod app_array {
                         file_line += bytes.iter().filter(|&&c| c == b'\n').count() as i64;
                         continue;
                     }
-                    if col >= header.ncols {
+                    if col >= header.ncols || row >= header.nrows {
                         return Err(fast_matrix_market::invalid_mm_line_55(
                             "Too many values in array (file too long)".to_string(),
                             file_line + 1,
@@ -127,7 +172,7 @@ pub mod app_array {
             return Ok(values);
         }
         let entries = read_body::read_matrix_market_body_line_562::<V>(instream, header, options)?;
-        let mut values = vec![V::default(); (header.nrows * header.ncols).max(0) as usize];
+        let mut values = limits::filled_vec(V::default(), dense_len)?;
         for (row, col, value) in entries {
             let offset = if order == storage_order::row_major {
                 row * header.ncols + col
@@ -135,14 +180,15 @@ pub mod app_array {
                 col * header.nrows + row
             };
             if let Some(slot) = values.get_mut(offset as usize) {
-                *slot = value;
+                // Duplicate coordinates are summed.
+                slot.add_assign_value(&value);
             }
         }
         Ok(values)
     }
 
     /// Translation of `read_matrix_market_array` at `fast_matrix_market/include/fast_matrix_market/app/array.hpp:66`.
-    pub fn read_matrix_market_array_line_66<V: triplet_value_type + Default>(
+    pub fn read_matrix_market_array_line_66<V: triplet_value_type + dense_parse_value>(
         instream: &mut impl BufRead,
         order: storage_order,
         options: &read_options,
@@ -153,7 +199,7 @@ pub mod app_array {
     }
 
     /// Translation of `read_matrix_market_array` at `fast_matrix_market/include/fast_matrix_market/app/array.hpp:82`.
-    pub fn read_matrix_market_array_line_82<V: triplet_value_type + Default>(
+    pub fn read_matrix_market_array_line_82<V: triplet_value_type + dense_parse_value>(
         instream: &mut impl BufRead,
         order: storage_order,
         options: &read_options,
@@ -170,7 +216,7 @@ pub mod app_array {
         order: storage_order,
         options: &write_options,
     ) -> Result<(), String> {
-        if header.nrows * header.ncols != values.len() as i64 {
+        if limits::dense_len(header.nrows, header.ncols).map_err(|err| err.msg)? != values.len() {
             return Err("Array length does not match matrix dimensions.".to_string());
         }
         header.nnz = values.len() as i64;
@@ -180,15 +226,26 @@ pub mod app_array {
         }
         header.format = format_type::array;
         header.symmetry = symmetry_type::general;
+        super::read_body::validate_body_header(&header).map_err(|err| err.msg)?;
+        formatters::check_values(&values, &header, options)?;
         header::write_header_line_278(os, &header, options.clone())
             .map_err(|err| err.to_string())?;
         let lf = formatters::line_formatter_line_20(header.clone(), options.clone());
-        let mut formatter =
-            formatters::array_formatter_line_314(lf, values, order, header.nrows, header.ncols);
         let mut chunks = Vec::new();
-        while formatters::has_next_line_317(&formatter) {
-            let chunk = formatters::next_chunk_line_351(&mut formatter, options);
-            chunks.push(formatters::operator_line_326(&chunk));
+        if header.nrows > 0 {
+            for col in 0..header.ncols {
+                let mut chunk = String::new();
+                formatters::format_array_column(
+                    &lf,
+                    &values,
+                    order,
+                    header.nrows,
+                    header.ncols,
+                    col,
+                    &mut chunk,
+                );
+                chunks.push(chunk);
+            }
         }
         write_body::write_body_line_66(os, &chunks, options).map_err(|err| err.to_string())
     }
@@ -251,8 +308,9 @@ pub mod app_doublet {
             header.field = V::field_type();
         }
         header.format = format_type::coordinate;
-        header::write_header_line_278(os, &header, options.clone())
-            .map_err(|err| err.to_string())?;
+        super::read_body::validate_body_header(&header).map_err(|err| err.msg)?;
+        formatters::check_indices(&indices, header.vector_length)?;
+        formatters::check_values(&values, &header, options)?;
         let lf = formatters::line_formatter {
             header: header.clone(),
             options: options.clone(),
@@ -260,6 +318,8 @@ pub mod app_doublet {
         let mut formatter =
             formatters::triplet_formatter_line_120(lf, indices.clone(), indices, values)
                 .map_err(|err| err.msg)?;
+        header::write_header_line_278(os, &header, options.clone())
+            .map_err(|err| err.to_string())?;
         let mut chunks = Vec::new();
         while formatters::has_next_line_134(&formatter) {
             let chunk = formatters::next_chunk_line_171(&mut formatter, options);
@@ -357,23 +417,39 @@ pub mod app_generator {
 
     /// Translation of `operator()` at `fast_matrix_market/include/fast_matrix_market/app/generator.hpp:34`.
     pub fn operator_line_34<V: formatters::write_value_type>(c: &chunk<V>) -> String {
-        let mut out = String::with_capacity((c.chunk_nnz.max(0) as usize) * 25);
+        let mut out = String::with_capacity((c.chunk_nnz.clamp(0, 1 << 16) as usize) * 25);
+        // This signature cannot report errors.
+        let _ = format_chunk(c, &mut out);
+        out
+    }
+
+    /// Format a whole chunk, and report the first entry that is not valid in the file, if any.
+    fn format_chunk<V: formatters::write_value_type>(
+        c: &chunk<V>,
+        out: &mut String,
+    ) -> Result<(), String> {
+        let mut result = Ok(());
         if let (Some(lf), Some(gen_callable)) = (&c.line_formatter, c.gen_callable) {
             for i in 0..c.chunk_nnz {
-                let (row, col, value) = gen_callable(c.chunk_offset + i);
+                let (row, col, value) = gen_callable(c.chunk_offset.saturating_add(i));
+                let fields = value.as_fields();
+                if result.is_ok() {
+                    result = formatters::check_indices(&[row], lf.header.nrows)
+                        .and_then(|()| formatters::check_indices(&[col], lf.header.ncols))
+                        .and_then(|()| {
+                            super::read_body::check_triangle(&lf.header, row, col)
+                                .map_err(str::to_string)
+                        })
+                        .and_then(|()| formatters::check_fields(&fields, &lf.header, &lf.options));
+                }
                 if V::is_pattern() {
                     out.push_str(&formatters::coord_matrix_pattern_line_42(row, col));
                 } else {
-                    out.push_str(&formatters::coord_matrix_line_23(
-                        lf,
-                        row,
-                        col,
-                        &value.as_fields(),
-                    ));
+                    out.push_str(&formatters::coord_matrix_line_23(lf, row, col, &fields));
                 }
             }
         }
-        out
+        result
     }
 
     /// Translation of `next_chunk` at `fast_matrix_market/include/fast_matrix_market/app/generator.hpp:54`.
@@ -383,6 +459,7 @@ pub mod app_generator {
     ) -> chunk<V> {
         let chunk_size = options
             .chunk_size_values
+            .max(1)
             .min(formatter.nnz - formatter.next_chunk_offset);
         let c = chunk {
             line_formatter: formatter.line_formatter.clone(),
@@ -410,16 +487,19 @@ pub mod app_generator {
             header.field = V::field_type();
         }
         header.format = format_type::coordinate;
-        header::write_header_line_278(os, &header, options.clone())
-            .map_err(|err| err.to_string())?;
-        let lf = formatters::line_formatter_line_20(header, options.clone());
+        super::read_body::validate_body_header(&header).map_err(|err| err.msg)?;
+        let lf = formatters::line_formatter_line_20(header.clone(), options.clone());
         let mut formatter = coo_independent_generator_formatter_line_17(lf, nnz, gen_callable)
             .map_err(|err| err.msg)?;
         let mut chunks = Vec::new();
         while has_next_line_24(&formatter) {
             let c = next_chunk_line_54(&mut formatter, options);
-            chunks.push(operator_line_34(&c));
+            let mut out = String::new();
+            format_chunk(&c, &mut out)?;
+            chunks.push(out);
         }
+        header::write_header_line_278(os, &header, options.clone())
+            .map_err(|err| err.to_string())?;
         write_body::write_body_line_66(os, &chunks, options).map_err(|err| err.to_string())
     }
 }
@@ -430,6 +510,7 @@ pub mod app_triplet {
     use super::field_conv;
     use super::formatters;
     use super::header;
+    use super::limits;
     use super::read_body::{self, line_counts};
     use super::thirdparty_task_thread_pool;
     use super::types::{
@@ -438,9 +519,12 @@ pub mod app_triplet {
     };
     use super::write_body;
     use super::Placeholder;
-    use std::any::TypeId;
+    use std::any::{Any, TypeId};
     use std::collections::VecDeque;
     use std::io::{BufRead, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::sync_channel;
+    use std::sync::{Arc, Mutex, PoisonError};
 
     pub trait triplet_value_type: Clone + Send + 'static {
         fn check_header_field(
@@ -610,6 +694,298 @@ pub mod app_triplet {
         }
     }
 
+    /// Read a coordinate body whose every line yields exactly one entry, writing entries directly
+    /// to their final position. `T` must be the same type as `V`.
+    fn read_coordinate_direct<T: triplet_value_type, V: triplet_value_type>(
+        instream: &mut impl BufRead,
+        header: &matrix_market_header,
+        options: &read_options,
+        threads: bool,
+        zero: T,
+    ) -> Result<(Vec<i64>, Vec<i64>, Vec<V>), fast_matrix_market::invalid_mm> {
+        let nnz = limits::to_len(header.nnz)?;
+        let mut rows = limits::filled_vec(0i64, nnz)?;
+        let mut cols = limits::filled_vec(0i64, nnz)?;
+        let mut values = limits::filled_vec(zero, nnz)?;
+        let element_num = if threads {
+            read_direct_parallel(instream, header, options, &mut rows, &mut cols, &mut values)?
+        } else {
+            let mut lc = line_counts {
+                file_line: header.header_line_count,
+                element_num: 0,
+            };
+            let mut done = 0usize;
+            loop {
+                let chunk = chunking::get_next_chunk_line_51(instream, options)
+                    .map_err(chunking::read_error)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                lc = parse_direct_chunk(
+                    &chunk,
+                    header,
+                    options,
+                    lc,
+                    &mut rows[done..],
+                    &mut cols[done..],
+                    &mut values[done..],
+                )?;
+                done = lc.element_num as usize;
+            }
+            lc.element_num
+        };
+        if element_num < header.nnz {
+            return Err(fast_matrix_market::invalid_mm_line_54(format!(
+                "Truncated file. Expected another {} lines.",
+                header.nnz - element_num
+            )));
+        }
+        // Safe, copy-free `Vec<T>` to `Vec<V>` for identical types.
+        let values: Box<dyn Any> = Box::new(values);
+        let values = values.downcast::<Vec<V>>().map_err(|_| {
+            fast_matrix_market::invalid_mm_line_54("Internal error: value type".to_string())
+        })?;
+        Ok((rows, cols, *values))
+    }
+
+    /// Parse chunks on worker threads, each into its own disjoint part of the output.
+    /// The scope joins every worker before returning, including on error or panic.
+    fn read_direct_parallel<T: triplet_value_type>(
+        instream: &mut impl BufRead,
+        header: &matrix_market_header,
+        options: &read_options,
+        rows: &mut [i64],
+        cols: &mut [i64],
+        values: &mut [T],
+    ) -> Result<i64, fast_matrix_market::invalid_mm> {
+        struct job<'a, T> {
+            index: usize,
+            chunk: String,
+            start: line_counts,
+            rows: &'a mut [i64],
+            cols: &'a mut [i64],
+            values: &'a mut [T],
+        }
+
+        let num_workers = thirdparty_task_thread_pool::effective_threads(options.num_threads);
+        // Error from the earliest failing chunk, so that reporting is deterministic.
+        let first_error: Mutex<Option<(usize, fast_matrix_market::invalid_mm)>> = Mutex::new(None);
+        let failed = AtomicBool::new(false);
+        let (mut rows, mut cols, mut values) = (rows, cols, values);
+
+        let (read_result, worker_panicked) = std::thread::scope(|scope| {
+            let (tx, rx) = sync_channel::<job<'_, T>>(num_workers);
+            // Only workers own the receiver, so `send` fails instead of blocking if all are gone.
+            let rx = Arc::new(Mutex::new(rx));
+            let mut handles = Vec::new();
+            for _ in 0..num_workers {
+                let rx = Arc::clone(&rx);
+                let (first_error, failed) = (&first_error, &failed);
+                let spawned = std::thread::Builder::new().spawn_scoped(scope, move || loop {
+                    let received = rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                    let Ok(job) = received else { break };
+                    if failed.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if let Err(err) = parse_direct_chunk(
+                        &job.chunk, header, options, job.start, job.rows, job.cols, job.values,
+                    ) {
+                        failed.store(true, Ordering::Relaxed);
+                        let mut first = first_error.lock().unwrap_or_else(PoisonError::into_inner);
+                        if first.as_ref().map_or(true, |(index, _)| job.index < *index) {
+                            *first = Some((job.index, err));
+                        }
+                    }
+                });
+                match spawned {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => break,
+                }
+            }
+            drop(rx);
+
+            let mut lc = line_counts {
+                file_line: header.header_line_count,
+                element_num: 0,
+            };
+            let mut index = 0usize;
+            let read_result = loop {
+                if failed.load(Ordering::Relaxed) {
+                    break Ok(lc.element_num);
+                }
+                let chunk = match chunking::get_next_chunk_line_51(instream, options) {
+                    Ok(chunk) => chunk,
+                    Err(err) => break Err(chunking::read_error(err)),
+                };
+                if chunk.is_empty() {
+                    break Ok(lc.element_num);
+                }
+                let counted = super::read_body_threads::count_chunk_lines_line_24(chunk);
+                let start = lc.clone();
+                lc.file_line += counted.counts.file_line;
+                lc.element_num += counted.counts.element_num;
+                // If the file is too long the last part is short, and its worker reports the error.
+                let len = usize::try_from(counted.counts.element_num)
+                    .unwrap_or(0)
+                    .min(rows.len());
+                let (job_rows, rest) = std::mem::take(&mut rows).split_at_mut(len);
+                rows = rest;
+                let (job_cols, rest) = std::mem::take(&mut cols).split_at_mut(len);
+                cols = rest;
+                let (job_values, rest) = std::mem::take(&mut values).split_at_mut(len);
+                values = rest;
+                let job = job {
+                    index,
+                    chunk: counted.chunk,
+                    start,
+                    rows: job_rows,
+                    cols: job_cols,
+                    values: job_values,
+                };
+                if tx.send(job).is_err() {
+                    break Err(fast_matrix_market::invalid_mm_line_54(
+                        "Internal error: no worker threads available".to_string(),
+                    ));
+                }
+                index += 1;
+            };
+            drop(tx);
+            let mut worker_panicked = false;
+            for handle in handles {
+                worker_panicked |= handle.join().is_err();
+            }
+            (read_result, worker_panicked)
+        });
+
+        let first_error = first_error
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, err)) = first_error {
+            return Err(err);
+        }
+        if worker_panicked {
+            return Err(fast_matrix_market::invalid_mm_line_54(
+                "Internal error: worker thread panicked".to_string(),
+            ));
+        }
+        read_result
+    }
+
+    /// Parse one chunk of coordinate lines into the given slots.
+    fn parse_direct_chunk<T: triplet_value_type>(
+        chunk: &str,
+        header: &matrix_market_header,
+        options: &read_options,
+        mut line: line_counts,
+        rows: &mut [i64],
+        cols: &mut [i64],
+        values: &mut [T],
+    ) -> Result<line_counts, fast_matrix_market::invalid_mm> {
+        #[inline(always)]
+        fn is_space(byte: u8) -> bool {
+            byte == b' ' || byte == b'\t' || byte == b'\r'
+        }
+        /// Skip spaces, then return the token at `pos`. Empty at the end of the line.
+        #[inline(always)]
+        fn next_field<'a>(text: &'a str, pos: &mut usize) -> &'a str {
+            let bytes = text.as_bytes();
+            while *pos < bytes.len() && is_space(bytes[*pos]) {
+                *pos += 1;
+            }
+            let start = *pos;
+            while *pos < bytes.len() && !is_space(bytes[*pos]) {
+                *pos += 1;
+            }
+            &text[start..*pos]
+        }
+        #[inline(always)]
+        fn parse_integer(field: &str) -> Option<i64> {
+            let (negative, digits) = match field.as_bytes() {
+                [b'-', rest @ ..] => (true, rest),
+                [b'+', rest @ ..] => (false, rest),
+                all => (false, all),
+            };
+            if digits.is_empty() {
+                return None;
+            }
+            let mut value = 0i64;
+            for &byte in digits {
+                if !byte.is_ascii_digit() {
+                    return None;
+                }
+                value = value.checked_mul(10)?.checked_add((byte - b'0') as i64)?;
+            }
+            Some(if negative { -value } else { value })
+        }
+        #[cold]
+        fn error(line: &line_counts, msg: &str) -> fast_matrix_market::invalid_mm {
+            fast_matrix_market::invalid_mm_line_55(msg.to_string(), line.file_line + 1)
+        }
+
+        let mut slots = rows.iter_mut().zip(cols.iter_mut()).zip(values.iter_mut());
+        let chunk_bytes = chunk.as_bytes();
+        let mut raw_start = 0usize;
+        while raw_start < chunk_bytes.len() {
+            let mut end = raw_start;
+            while end < chunk_bytes.len() && chunk_bytes[end] != b'\n' {
+                end += 1;
+            }
+            let has_newline = end < chunk_bytes.len();
+            let text = &chunk[raw_start..end];
+            if chunking::is_line_too_long(text) {
+                return Err(error(&line, chunking::LINE_TOO_LONG));
+            }
+            raw_start = end + 1;
+
+            let mut pos = 0usize;
+            let row_field = next_field(text, &mut pos);
+            if row_field.is_empty() {
+                line.file_line += has_newline as i64;
+                continue;
+            }
+            let Some(((row_slot, col_slot), value_slot)) = slots.next() else {
+                return Err(error(&line, "Too many lines in file (file too long)"));
+            };
+            let row =
+                parse_integer(row_field).ok_or_else(|| error(&line, "Invalid integer value."))?;
+            let col = if header.object == object_type::matrix {
+                let col = parse_integer(next_field(text, &mut pos))
+                    .ok_or_else(|| error(&line, "Invalid integer value."))?;
+                if row <= 0 || row > header.nrows {
+                    return Err(error(&line, "Row index out of bounds"));
+                }
+                if col <= 0 || col > header.ncols {
+                    return Err(error(&line, "Column index out of bounds"));
+                }
+                read_body::check_triangle(header, row, col).map_err(|msg| error(&line, msg))?;
+                col
+            } else {
+                if row <= 0 || row > header.vector_length {
+                    return Err(error(&line, "Vector index out of bounds"));
+                }
+                1
+            };
+            let value = if header.field == field_type::pattern {
+                T::pattern_value()
+            } else {
+                let real = next_field(text, &mut pos);
+                let imaginary = if header.field == field_type::complex {
+                    next_field(text, &mut pos)
+                } else {
+                    ""
+                };
+                read_body::read_real_or_complex_line_193::<T>(&[real, imaginary], header, options)
+                    .map_err(|err| error(&line, &err.msg))?
+            };
+            *row_slot = row - 1;
+            *col_slot = col - 1;
+            *value_slot = value;
+            line.file_line += 1;
+            line.element_num += 1;
+        }
+        Ok(line)
+    }
+
     /// Translation of `read_matrix_market_body_triplet` at `fast_matrix_market/include/fast_matrix_market/app/triplet.hpp:84`.
     pub fn read_matrix_market_body_triplet_line_84<V: triplet_value_type>(
         instream: &mut impl BufRead,
@@ -622,1062 +998,87 @@ pub mod app_triplet {
         if app_generalize {
             app_options.generalize_symmetry = false;
         }
-        let base_nnz = header.nnz.max(0) as usize;
-        let mut rows = Vec::with_capacity(base_nnz);
-        let mut cols = Vec::with_capacity(base_nnz);
-        let mut values = Vec::<V>::with_capacity(base_nnz);
-        let threads = app_options.parallel_ok && app_options.num_threads != 1;
-        if threads
-            && TypeId::of::<V>() == TypeId::of::<()>()
-            && header.format == format_type::coordinate
-            && header.object == object_type::matrix
-            && header.field == field_type::pattern
-            && (header.symmetry == symmetry_type::general || app_generalize)
-        {
-            let requested_threads = if app_options.num_threads < 1 {
-                std::thread::available_parallelism()
-                    .map(|count| count.get())
-                    .unwrap_or(1)
-            } else {
-                app_options.num_threads as usize
-            };
-            let inflight_count = requested_threads.saturating_add(1).max(1);
-            let mut pool =
-                thirdparty_task_thread_pool::task_thread_pool_line_137(requested_threads);
-            let mut futures: VecDeque<
-                std::sync::mpsc::Receiver<Result<(), fast_matrix_market::invalid_mm>>,
-            > = VecDeque::new();
-            let mut lc = line_counts {
-                file_line: header.header_line_count,
-                element_num: 0,
-            };
-            let mut direct_rows = vec![0i64; base_nnz];
-            let mut direct_cols = vec![0i64; base_nnz];
-            let rows_addr = direct_rows.as_mut_ptr() as usize;
-            let cols_addr = direct_cols.as_mut_ptr() as usize;
-
-            loop {
-                while futures.len() >= inflight_count {
-                    match futures.pop_front().unwrap().recv().unwrap() {
-                        Ok(()) => {}
-                        Err(err) => {
-                            thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
-                            return Err(err);
-                        }
-                    }
-                }
-
-                let chunk = chunking::get_next_chunk_line_51(instream, &app_options)
-                    .map_err(|_| fast_matrix_market::invalid_mm_line_54("I/O error".to_string()))?;
-                if chunk.is_empty() {
-                    break;
-                }
-                let counted = super::read_body_threads::count_chunk_lines_line_24(chunk);
-                if lc.element_num > header.nnz {
-                    thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
-                    return Err(fast_matrix_market::invalid_mm_line_55(
-                        "File too long".to_string(),
-                        lc.file_line + 1,
-                    ));
-                }
-                let start_lc = lc.clone();
-                let counts = counted.counts;
-                lc.file_line += counts.file_line;
-                lc.element_num += counts.element_num;
-                let header_for_task = header.clone();
-                futures.push_back(thirdparty_task_thread_pool::std_future_r_submit_line_248(
-                    &mut pool,
-                    move || {
-                        let rows_ptr = rows_addr as *mut i64;
-                        let cols_ptr = cols_addr as *mut i64;
-                        let mut line = start_lc;
-                        let mut offset = line.element_num.max(0) as usize;
-                        let parse_integer_field = |field: &str| -> Result<i64, ()> {
-                            let bytes = field.as_bytes();
-                            let mut pos = 0usize;
-                            let negative = pos < bytes.len() && bytes[pos] == b'-';
-                            if pos < bytes.len() && (bytes[pos] == b'+' || bytes[pos] == b'-') {
-                                pos += 1;
-                            }
-                            if pos == bytes.len() {
-                                return Err(());
-                            }
-                            let mut value = 0i64;
-                            while pos < bytes.len() {
-                                let byte = bytes[pos];
-                                if !byte.is_ascii_digit() {
-                                    return Err(());
-                                }
-                                value = value
-                                    .checked_mul(10)
-                                    .and_then(|value| value.checked_add((byte - b'0') as i64))
-                                    .ok_or(())?;
-                                pos += 1;
-                            }
-                            if negative {
-                                value.checked_neg().ok_or(())
-                            } else {
-                                Ok(value)
-                            }
-                        };
-
-                        let chunk_bytes = counted.chunk.as_bytes();
-                        let mut raw_start = 0usize;
-                        while raw_start < chunk_bytes.len() {
-                            let mut raw_end = raw_start;
-                            while raw_end < chunk_bytes.len() && chunk_bytes[raw_end] != b'\n' {
-                                raw_end += 1;
-                            }
-                            if raw_end < chunk_bytes.len() {
-                                raw_end += 1;
-                            }
-                            let raw_line = &counted.chunk[raw_start..raw_end];
-                            raw_start = raw_end;
-                            let bytes = raw_line.as_bytes();
-                            let mut end = bytes.len();
-                            while end > 0
-                                && (bytes[end - 1] == b' '
-                                    || bytes[end - 1] == b'\t'
-                                    || bytes[end - 1] == b'\r'
-                                    || bytes[end - 1] == b'\n')
-                            {
-                                end -= 1;
-                            }
-                            let mut pos = 0usize;
-                            while pos < end
-                                && (bytes[pos] == b' '
-                                    || bytes[pos] == b'\t'
-                                    || bytes[pos] == b'\r')
-                            {
-                                pos += 1;
-                            }
-                            if pos == end {
-                                line.file_line +=
-                                    bytes.iter().filter(|&&c| c == b'\n').count() as i64;
-                                continue;
-                            }
-                            if line.element_num >= header_for_task.nnz {
-                                return Err(fast_matrix_market::invalid_mm_line_55(
-                                    "Too many lines in file (file too long)".to_string(),
-                                    line.file_line + 1,
-                                ));
-                            }
-                            let row_start = pos;
-                            while pos < end
-                                && bytes[pos] != b' '
-                                && bytes[pos] != b'\t'
-                                && bytes[pos] != b'\r'
-                                && bytes[pos] != b'\n'
-                            {
-                                pos += 1;
-                            }
-                            let row_field = &raw_line[row_start..pos];
-                            let row_one = parse_integer_field(row_field).map_err(|_| {
-                                fast_matrix_market::invalid_mm_line_55(
-                                    "Invalid integer value.".to_string(),
-                                    line.file_line + 1,
-                                )
-                            })?;
-                            while pos < end
-                                && (bytes[pos] == b' '
-                                    || bytes[pos] == b'\t'
-                                    || bytes[pos] == b'\r')
-                            {
-                                pos += 1;
-                            }
-                            let col_start = pos;
-                            while pos < end
-                                && bytes[pos] != b' '
-                                && bytes[pos] != b'\t'
-                                && bytes[pos] != b'\r'
-                                && bytes[pos] != b'\n'
-                            {
-                                pos += 1;
-                            }
-                            let col_field = &raw_line[col_start..pos];
-                            let col_one = parse_integer_field(col_field).map_err(|_| {
-                                fast_matrix_market::invalid_mm_line_55(
-                                    "Invalid integer value.".to_string(),
-                                    line.file_line + 1,
-                                )
-                            })?;
-                            if row_one <= 0 || row_one > header_for_task.nrows {
-                                return Err(fast_matrix_market::invalid_mm_line_55(
-                                    "Row index out of bounds".to_string(),
-                                    line.file_line + 1,
-                                ));
-                            }
-                            if col_one <= 0 || col_one > header_for_task.ncols {
-                                return Err(fast_matrix_market::invalid_mm_line_55(
-                                    "Column index out of bounds".to_string(),
-                                    line.file_line + 1,
-                                ));
-                            }
-                            unsafe {
-                                *rows_ptr.add(offset) = row_one - 1;
-                                *cols_ptr.add(offset) = col_one - 1;
-                            }
-                            offset += 1;
-                            line.file_line += 1;
-                            line.element_num += 1;
-                        }
-                        Ok(())
-                    },
-                ));
-            }
-
-            while let Some(rx) = futures.pop_front() {
-                match rx.recv().unwrap() {
-                    Ok(()) => {}
-                    Err(err) => {
-                        thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
-                        return Err(err);
-                    }
-                }
-            }
-            thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
-            if lc.element_num < header.nnz {
-                return Err(fast_matrix_market::invalid_mm_line_54(format!(
-                    "Truncated file. Expected another {} lines.",
-                    header.nnz - lc.element_num
-                )));
-            }
-            let mut values: Vec<V> = (0..base_nnz).map(|_| V::pattern_value()).collect();
-            if app_generalize && header.symmetry != symmetry_type::general {
-                let orig_size = direct_rows.len();
-                for i in 0..orig_size {
-                    if direct_rows[i] == direct_cols[i] {
-                        continue;
-                    }
-                    direct_rows.push(direct_cols[i]);
-                    direct_cols.push(direct_rows[i]);
-                    let value = values[i].symmetric_value(header.symmetry);
-                    values.push(value);
-                }
-            }
-            return Ok((direct_rows, direct_cols, values));
-        }
-        if threads
-            && TypeId::of::<V>() == TypeId::of::<f64>()
-            && header.format == format_type::coordinate
+        read_body::validate_body_header(header)?;
+        // Triangular array storage has no closed-form chunk start position here, so it is sequential.
+        let threads = app_options.parallel_ok
+            && app_options.num_threads != 1
+            && !(header.symmetry != symmetry_type::general && header.format == format_type::array);
+        // One output entry per line, so lines can be parsed straight into their final position.
+        let direct = header.format == format_type::coordinate
+            && (header.symmetry == symmetry_type::general || !app_options.generalize_symmetry);
+        let value_type = TypeId::of::<V>();
+        let direct_result = if !direct {
+            None
+        } else if value_type == TypeId::of::<f64>()
             && (header.field == field_type::real || header.field == field_type::integer)
-            && (header.symmetry == symmetry_type::general || app_generalize)
         {
-            let requested_threads = if app_options.num_threads < 1 {
-                std::thread::available_parallelism()
-                    .map(|count| count.get())
-                    .unwrap_or(1)
-            } else {
-                app_options.num_threads as usize
-            };
-            let inflight_count = requested_threads.saturating_add(1).max(1);
-            let mut pool =
-                thirdparty_task_thread_pool::task_thread_pool_line_137(requested_threads);
-            let mut futures: VecDeque<
-                std::sync::mpsc::Receiver<Result<(), fast_matrix_market::invalid_mm>>,
-            > = VecDeque::new();
-            let mut lc = line_counts {
-                file_line: header.header_line_count,
-                element_num: 0,
-            };
-            let mut direct_rows = vec![0i64; base_nnz];
-            let mut direct_cols = vec![0i64; base_nnz];
-            let mut direct_values = vec![0f64; base_nnz];
-            let rows_addr = direct_rows.as_mut_ptr() as usize;
-            let cols_addr = direct_cols.as_mut_ptr() as usize;
-            let values_addr = direct_values.as_mut_ptr() as usize;
-
-            loop {
-                while futures.len() >= inflight_count {
-                    match futures.pop_front().unwrap().recv().unwrap() {
-                        Ok(()) => {}
-                        Err(err) => {
-                            thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
-                            return Err(err);
-                        }
-                    }
-                }
-
-                let chunk = chunking::get_next_chunk_line_51(instream, &app_options)
-                    .map_err(|_| fast_matrix_market::invalid_mm_line_54("I/O error".to_string()))?;
-                if chunk.is_empty() {
-                    break;
-                }
-                let counted = super::read_body_threads::count_chunk_lines_line_24(chunk);
-                if lc.element_num > header.nnz {
-                    thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
-                    return Err(fast_matrix_market::invalid_mm_line_55(
-                        "File too long".to_string(),
-                        lc.file_line + 1,
-                    ));
-                }
-                let start_lc = lc.clone();
-                let counts = counted.counts;
-                lc.file_line += counts.file_line;
-                lc.element_num += counts.element_num;
-                let header_for_task = header.clone();
-                let options_for_task = app_options.clone();
-                futures.push_back(thirdparty_task_thread_pool::std_future_r_submit_line_248(
-                    &mut pool,
-                    move || {
-                        let rows_ptr = rows_addr as *mut i64;
-                        let cols_ptr = cols_addr as *mut i64;
-                        let values_ptr = values_addr as *mut f64;
-                        let mut line = start_lc;
-                        let mut offset = line.element_num.max(0) as usize;
-                        let parse_integer_field = |field: &str| -> Result<i64, ()> {
-                            let bytes = field.as_bytes();
-                            let mut pos = 0usize;
-                            let negative = pos < bytes.len() && bytes[pos] == b'-';
-                            if pos < bytes.len() && (bytes[pos] == b'+' || bytes[pos] == b'-') {
-                                pos += 1;
-                            }
-                            if pos == bytes.len() {
-                                return Err(());
-                            }
-                            let mut value = 0i64;
-                            while pos < bytes.len() {
-                                let byte = bytes[pos];
-                                if !byte.is_ascii_digit() {
-                                    return Err(());
-                                }
-                                value = value
-                                    .checked_mul(10)
-                                    .and_then(|value| value.checked_add((byte - b'0') as i64))
-                                    .ok_or(())?;
-                                pos += 1;
-                            }
-                            if negative {
-                                value.checked_neg().ok_or(())
-                            } else {
-                                Ok(value)
-                            }
-                        };
-
-                        let chunk_bytes = counted.chunk.as_bytes();
-                        let mut raw_start = 0usize;
-                        while raw_start < chunk_bytes.len() {
-                            let mut raw_end = raw_start;
-                            while raw_end < chunk_bytes.len() && chunk_bytes[raw_end] != b'\n' {
-                                raw_end += 1;
-                            }
-                            if raw_end < chunk_bytes.len() {
-                                raw_end += 1;
-                            }
-                            let raw_line = &counted.chunk[raw_start..raw_end];
-                            raw_start = raw_end;
-                            let bytes = raw_line.as_bytes();
-                            let mut end = bytes.len();
-                            while end > 0
-                                && (bytes[end - 1] == b' '
-                                    || bytes[end - 1] == b'\t'
-                                    || bytes[end - 1] == b'\r'
-                                    || bytes[end - 1] == b'\n')
-                            {
-                                end -= 1;
-                            }
-                            let mut pos = 0usize;
-                            while pos < end
-                                && (bytes[pos] == b' '
-                                    || bytes[pos] == b'\t'
-                                    || bytes[pos] == b'\r')
-                            {
-                                pos += 1;
-                            }
-                            if pos == end {
-                                line.file_line +=
-                                    bytes.iter().filter(|&&c| c == b'\n').count() as i64;
-                                continue;
-                            }
-                            if line.element_num >= header_for_task.nnz {
-                                return Err(fast_matrix_market::invalid_mm_line_55(
-                                    "Too many lines in file (file too long)".to_string(),
-                                    line.file_line + 1,
-                                ));
-                            }
-                            let row_start = pos;
-                            while pos < end
-                                && bytes[pos] != b' '
-                                && bytes[pos] != b'\t'
-                                && bytes[pos] != b'\r'
-                                && bytes[pos] != b'\n'
-                            {
-                                pos += 1;
-                            }
-                            let row_field = &raw_line[row_start..pos];
-                            let row_one = parse_integer_field(row_field).map_err(|_| {
-                                fast_matrix_market::invalid_mm_line_55(
-                                    "Invalid integer value.".to_string(),
-                                    line.file_line + 1,
-                                )
-                            })?;
-                            let (row_zero, col_zero) =
-                                if header_for_task.object == object_type::matrix {
-                                    while pos < end
-                                        && (bytes[pos] == b' '
-                                            || bytes[pos] == b'\t'
-                                            || bytes[pos] == b'\r')
-                                    {
-                                        pos += 1;
-                                    }
-                                    let col_start = pos;
-                                    while pos < end
-                                        && bytes[pos] != b' '
-                                        && bytes[pos] != b'\t'
-                                        && bytes[pos] != b'\r'
-                                        && bytes[pos] != b'\n'
-                                    {
-                                        pos += 1;
-                                    }
-                                    let col_field = &raw_line[col_start..pos];
-                                    let col_one = parse_integer_field(col_field).map_err(|_| {
-                                        fast_matrix_market::invalid_mm_line_55(
-                                            "Invalid integer value.".to_string(),
-                                            line.file_line + 1,
-                                        )
-                                    })?;
-                                    if row_one <= 0 || row_one > header_for_task.nrows {
-                                        return Err(fast_matrix_market::invalid_mm_line_55(
-                                            "Row index out of bounds".to_string(),
-                                            line.file_line + 1,
-                                        ));
-                                    }
-                                    if col_one <= 0 || col_one > header_for_task.ncols {
-                                        return Err(fast_matrix_market::invalid_mm_line_55(
-                                            "Column index out of bounds".to_string(),
-                                            line.file_line + 1,
-                                        ));
-                                    }
-                                    (row_one - 1, col_one - 1)
-                                } else {
-                                    if row_one <= 0 || row_one > header_for_task.vector_length {
-                                        return Err(fast_matrix_market::invalid_mm_line_55(
-                                            "Vector index out of bounds".to_string(),
-                                            line.file_line + 1,
-                                        ));
-                                    }
-                                    (row_one - 1, 0)
-                                };
-                            while pos < end
-                                && (bytes[pos] == b' '
-                                    || bytes[pos] == b'\t'
-                                    || bytes[pos] == b'\r')
-                            {
-                                pos += 1;
-                            }
-                            let value_start = pos;
-                            while pos < end
-                                && bytes[pos] != b' '
-                                && bytes[pos] != b'\t'
-                                && bytes[pos] != b'\r'
-                                && bytes[pos] != b'\n'
-                            {
-                                pos += 1;
-                            }
-                            if value_start == pos {
-                                return Err(fast_matrix_market::invalid_mm_line_55(
-                                    "Invalid floating-point value.".to_string(),
-                                    line.file_line + 1,
-                                ));
-                            }
-                            let value_field = &raw_line[value_start..pos];
-                            let value = read_body::read_real_or_complex_line_193::<f64>(
-                                &[value_field],
-                                &header_for_task,
-                                &options_for_task,
-                            )
-                            .map_err(|err| {
-                                fast_matrix_market::invalid_mm_line_55(err.msg, line.file_line + 1)
-                            })?;
-                            unsafe {
-                                *rows_ptr.add(offset) = row_zero;
-                                *cols_ptr.add(offset) = col_zero;
-                                *values_ptr.add(offset) = value;
-                            }
-                            offset += 1;
-                            line.file_line += 1;
-                            line.element_num += 1;
-                        }
-                        Ok(())
-                    },
-                ));
-            }
-
-            while let Some(rx) = futures.pop_front() {
-                match rx.recv().unwrap() {
-                    Ok(()) => {}
-                    Err(err) => {
-                        thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
-                        return Err(err);
-                    }
-                }
-            }
-            thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
-            if lc.element_num < header.nnz {
-                return Err(fast_matrix_market::invalid_mm_line_54(format!(
-                    "Truncated file. Expected another {} lines.",
-                    header.nnz - lc.element_num
-                )));
-            }
-            let mut values = unsafe {
-                let mut values = std::mem::ManuallyDrop::new(direct_values);
-                Vec::from_raw_parts(
-                    values.as_mut_ptr() as *mut V,
-                    values.len(),
-                    values.capacity(),
-                )
-            };
-            if app_generalize && header.symmetry != symmetry_type::general {
-                let orig_size = direct_rows.len();
-                for i in 0..orig_size {
-                    if direct_rows[i] == direct_cols[i] {
-                        continue;
-                    }
-                    direct_rows.push(direct_cols[i]);
-                    direct_cols.push(direct_rows[i]);
-                    let value = values[i].symmetric_value(header.symmetry);
-                    values.push(value);
-                }
-            }
-            return Ok((direct_rows, direct_cols, values));
-        }
-        if threads
-            && TypeId::of::<V>() == TypeId::of::<(f64, f64)>()
-            && header.format == format_type::coordinate
+            Some(read_coordinate_direct(
+                instream,
+                header,
+                &app_options,
+                threads,
+                0f64,
+            )?)
+        } else if threads
+            && value_type == TypeId::of::<(f64, f64)>()
             && header.field == field_type::complex
-            && (header.symmetry == symmetry_type::general || app_generalize)
         {
-            let requested_threads = if app_options.num_threads < 1 {
-                std::thread::available_parallelism()
-                    .map(|count| count.get())
-                    .unwrap_or(1)
-            } else {
-                app_options.num_threads as usize
-            };
-            let inflight_count = requested_threads.saturating_add(1).max(1);
-            let mut pool =
-                thirdparty_task_thread_pool::task_thread_pool_line_137(requested_threads);
-            let mut futures: VecDeque<
-                std::sync::mpsc::Receiver<Result<(), fast_matrix_market::invalid_mm>>,
-            > = VecDeque::new();
-            let mut lc = line_counts {
-                file_line: header.header_line_count,
-                element_num: 0,
-            };
-            let mut direct_rows = vec![0i64; base_nnz];
-            let mut direct_cols = vec![0i64; base_nnz];
-            let mut direct_values = vec![(0f64, 0f64); base_nnz];
-            let rows_addr = direct_rows.as_mut_ptr() as usize;
-            let cols_addr = direct_cols.as_mut_ptr() as usize;
-            let values_addr = direct_values.as_mut_ptr() as usize;
-
-            loop {
-                while futures.len() >= inflight_count {
-                    match futures.pop_front().unwrap().recv().unwrap() {
-                        Ok(()) => {}
-                        Err(err) => {
-                            thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
-                            return Err(err);
-                        }
-                    }
-                }
-
-                let chunk = chunking::get_next_chunk_line_51(instream, &app_options)
-                    .map_err(|_| fast_matrix_market::invalid_mm_line_54("I/O error".to_string()))?;
-                if chunk.is_empty() {
-                    break;
-                }
-                let counted = super::read_body_threads::count_chunk_lines_line_24(chunk);
-                if lc.element_num > header.nnz {
-                    thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
-                    return Err(fast_matrix_market::invalid_mm_line_55(
-                        "File too long".to_string(),
-                        lc.file_line + 1,
-                    ));
-                }
-                let start_lc = lc.clone();
-                let counts = counted.counts;
-                lc.file_line += counts.file_line;
-                lc.element_num += counts.element_num;
-                let header_for_task = header.clone();
-                let options_for_task = app_options.clone();
-                futures.push_back(thirdparty_task_thread_pool::std_future_r_submit_line_248(
-                    &mut pool,
-                    move || {
-                        let rows_ptr = rows_addr as *mut i64;
-                        let cols_ptr = cols_addr as *mut i64;
-                        let values_ptr = values_addr as *mut (f64, f64);
-                        let mut line = start_lc;
-                        let mut offset = line.element_num.max(0) as usize;
-                        let parse_integer_field = |field: &str| -> Result<i64, ()> {
-                            let bytes = field.as_bytes();
-                            let mut pos = 0usize;
-                            let negative = pos < bytes.len() && bytes[pos] == b'-';
-                            if pos < bytes.len() && (bytes[pos] == b'+' || bytes[pos] == b'-') {
-                                pos += 1;
-                            }
-                            if pos == bytes.len() {
-                                return Err(());
-                            }
-                            let mut value = 0i64;
-                            while pos < bytes.len() {
-                                let byte = bytes[pos];
-                                if !byte.is_ascii_digit() {
-                                    return Err(());
-                                }
-                                value = value
-                                    .checked_mul(10)
-                                    .and_then(|value| value.checked_add((byte - b'0') as i64))
-                                    .ok_or(())?;
-                                pos += 1;
-                            }
-                            if negative {
-                                value.checked_neg().ok_or(())
-                            } else {
-                                Ok(value)
-                            }
-                        };
-
-                        let chunk_bytes = counted.chunk.as_bytes();
-                        let mut raw_start = 0usize;
-                        while raw_start < chunk_bytes.len() {
-                            let mut raw_end = raw_start;
-                            while raw_end < chunk_bytes.len() && chunk_bytes[raw_end] != b'\n' {
-                                raw_end += 1;
-                            }
-                            if raw_end < chunk_bytes.len() {
-                                raw_end += 1;
-                            }
-                            let raw_line = &counted.chunk[raw_start..raw_end];
-                            raw_start = raw_end;
-                            let bytes = raw_line.as_bytes();
-                            let mut end = bytes.len();
-                            while end > 0
-                                && (bytes[end - 1] == b' '
-                                    || bytes[end - 1] == b'\t'
-                                    || bytes[end - 1] == b'\r'
-                                    || bytes[end - 1] == b'\n')
-                            {
-                                end -= 1;
-                            }
-                            let mut pos = 0usize;
-                            while pos < end
-                                && (bytes[pos] == b' '
-                                    || bytes[pos] == b'\t'
-                                    || bytes[pos] == b'\r')
-                            {
-                                pos += 1;
-                            }
-                            if pos == end {
-                                line.file_line +=
-                                    bytes.iter().filter(|&&c| c == b'\n').count() as i64;
-                                continue;
-                            }
-                            if line.element_num >= header_for_task.nnz {
-                                return Err(fast_matrix_market::invalid_mm_line_55(
-                                    "Too many lines in file (file too long)".to_string(),
-                                    line.file_line + 1,
-                                ));
-                            }
-                            let row_start = pos;
-                            while pos < end
-                                && bytes[pos] != b' '
-                                && bytes[pos] != b'\t'
-                                && bytes[pos] != b'\r'
-                                && bytes[pos] != b'\n'
-                            {
-                                pos += 1;
-                            }
-                            let row_field = &raw_line[row_start..pos];
-                            let row_one = parse_integer_field(row_field).map_err(|_| {
-                                fast_matrix_market::invalid_mm_line_55(
-                                    "Invalid integer value.".to_string(),
-                                    line.file_line + 1,
-                                )
-                            })?;
-                            let (row_zero, col_zero) =
-                                if header_for_task.object == object_type::matrix {
-                                    while pos < end
-                                        && (bytes[pos] == b' '
-                                            || bytes[pos] == b'\t'
-                                            || bytes[pos] == b'\r')
-                                    {
-                                        pos += 1;
-                                    }
-                                    let col_start = pos;
-                                    while pos < end
-                                        && bytes[pos] != b' '
-                                        && bytes[pos] != b'\t'
-                                        && bytes[pos] != b'\r'
-                                        && bytes[pos] != b'\n'
-                                    {
-                                        pos += 1;
-                                    }
-                                    let col_field = &raw_line[col_start..pos];
-                                    let col_one = parse_integer_field(col_field).map_err(|_| {
-                                        fast_matrix_market::invalid_mm_line_55(
-                                            "Invalid integer value.".to_string(),
-                                            line.file_line + 1,
-                                        )
-                                    })?;
-                                    if row_one <= 0 || row_one > header_for_task.nrows {
-                                        return Err(fast_matrix_market::invalid_mm_line_55(
-                                            "Row index out of bounds".to_string(),
-                                            line.file_line + 1,
-                                        ));
-                                    }
-                                    if col_one <= 0 || col_one > header_for_task.ncols {
-                                        return Err(fast_matrix_market::invalid_mm_line_55(
-                                            "Column index out of bounds".to_string(),
-                                            line.file_line + 1,
-                                        ));
-                                    }
-                                    (row_one - 1, col_one - 1)
-                                } else {
-                                    if row_one <= 0 || row_one > header_for_task.vector_length {
-                                        return Err(fast_matrix_market::invalid_mm_line_55(
-                                            "Vector index out of bounds".to_string(),
-                                            line.file_line + 1,
-                                        ));
-                                    }
-                                    (row_one - 1, 0)
-                                };
-                            while pos < end
-                                && (bytes[pos] == b' '
-                                    || bytes[pos] == b'\t'
-                                    || bytes[pos] == b'\r')
-                            {
-                                pos += 1;
-                            }
-                            let real_start = pos;
-                            while pos < end
-                                && bytes[pos] != b' '
-                                && bytes[pos] != b'\t'
-                                && bytes[pos] != b'\r'
-                                && bytes[pos] != b'\n'
-                            {
-                                pos += 1;
-                            }
-                            if real_start == pos {
-                                return Err(fast_matrix_market::invalid_mm_line_55(
-                                    "Invalid floating-point value.".to_string(),
-                                    line.file_line + 1,
-                                ));
-                            }
-                            let real_end = pos;
-                            while pos < end
-                                && (bytes[pos] == b' '
-                                    || bytes[pos] == b'\t'
-                                    || bytes[pos] == b'\r')
-                            {
-                                pos += 1;
-                            }
-                            let imaginary_start = pos;
-                            while pos < end
-                                && bytes[pos] != b' '
-                                && bytes[pos] != b'\t'
-                                && bytes[pos] != b'\r'
-                                && bytes[pos] != b'\n'
-                            {
-                                pos += 1;
-                            }
-                            if imaginary_start == pos {
-                                return Err(fast_matrix_market::invalid_mm_line_55(
-                                    "Invalid floating-point value.".to_string(),
-                                    line.file_line + 1,
-                                ));
-                            }
-                            let real_field = &raw_line[real_start..real_end];
-                            let imaginary_field = &raw_line[imaginary_start..pos];
-                            let value = read_body::read_real_or_complex_line_193::<(f64, f64)>(
-                                &[real_field, imaginary_field],
-                                &header_for_task,
-                                &options_for_task,
-                            )
-                            .map_err(|err| {
-                                fast_matrix_market::invalid_mm_line_55(err.msg, line.file_line + 1)
-                            })?;
-                            unsafe {
-                                *rows_ptr.add(offset) = row_zero;
-                                *cols_ptr.add(offset) = col_zero;
-                                *values_ptr.add(offset) = value;
-                            }
-                            offset += 1;
-                            line.file_line += 1;
-                            line.element_num += 1;
-                        }
-                        Ok(())
-                    },
-                ));
+            Some(read_coordinate_direct(
+                instream,
+                header,
+                &app_options,
+                threads,
+                (0f64, 0f64),
+            )?)
+        } else if threads && value_type == TypeId::of::<()>() && header.field == field_type::pattern
+        {
+            Some(read_coordinate_direct(
+                instream,
+                header,
+                &app_options,
+                threads,
+                (),
+            )?)
+        } else {
+            None
+        };
+        if let Some((mut rows, mut cols, mut values)) = direct_result {
+            if app_generalize {
+                generalize_symmetry_triplet_line_45(
+                    &mut rows,
+                    &mut cols,
+                    &mut values,
+                    header.symmetry,
+                );
             }
-
-            while let Some(rx) = futures.pop_front() {
-                match rx.recv().unwrap() {
-                    Ok(()) => {}
-                    Err(err) => {
-                        thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
-                        return Err(err);
-                    }
-                }
-            }
-            thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
-            if lc.element_num < header.nnz {
-                return Err(fast_matrix_market::invalid_mm_line_54(format!(
-                    "Truncated file. Expected another {} lines.",
-                    header.nnz - lc.element_num
-                )));
-            }
-            let mut values = unsafe {
-                let mut values = std::mem::ManuallyDrop::new(direct_values);
-                Vec::from_raw_parts(
-                    values.as_mut_ptr() as *mut V,
-                    values.len(),
-                    values.capacity(),
-                )
-            };
-            if app_generalize && header.symmetry != symmetry_type::general {
-                let orig_size = direct_rows.len();
-                for i in 0..orig_size {
-                    if direct_rows[i] == direct_cols[i] {
-                        continue;
-                    }
-                    direct_rows.push(direct_cols[i]);
-                    direct_cols.push(direct_rows[i]);
-                    let value = values[i].symmetric_value(header.symmetry);
-                    values.push(value);
-                }
-            }
-            return Ok((direct_rows, direct_cols, values));
+            return Ok((rows, cols, values));
         }
+        let base_nnz = limits::to_len(header.nnz)?;
+        let mut rows = limits::vec_with_capacity(base_nnz)?;
+        let mut cols = limits::vec_with_capacity(base_nnz)?;
+        let mut values = limits::vec_with_capacity::<V>(base_nnz)?;
         if header.format == format_type::coordinate
             && (header.symmetry == symmetry_type::general || !app_options.generalize_symmetry)
             && !threads
         {
-            if TypeId::of::<V>() == TypeId::of::<f64>()
-                && (header.field == field_type::real || header.field == field_type::integer)
-            {
-                let mut lc = line_counts {
-                    file_line: header.header_line_count,
-                    element_num: 0,
-                };
-                let mut direct_rows = vec![0i64; base_nnz];
-                let mut direct_cols = vec![0i64; base_nnz];
-                let mut direct_values = vec![0f64; base_nnz];
-                let mut offset = 0usize;
-                let parse_integer_field = |field: &str| -> Result<i64, ()> {
-                    let bytes = field.as_bytes();
-                    let mut pos = 0usize;
-                    let negative = pos < bytes.len() && bytes[pos] == b'-';
-                    if pos < bytes.len() && (bytes[pos] == b'+' || bytes[pos] == b'-') {
-                        pos += 1;
-                    }
-                    if pos == bytes.len() {
-                        return Err(());
-                    }
-                    let mut value = 0i64;
-                    while pos < bytes.len() {
-                        let byte = bytes[pos];
-                        if !byte.is_ascii_digit() {
-                            return Err(());
-                        }
-                        value = value
-                            .checked_mul(10)
-                            .and_then(|value| value.checked_add((byte - b'0') as i64))
-                            .ok_or(())?;
-                        pos += 1;
-                    }
-                    if negative {
-                        value.checked_neg().ok_or(())
-                    } else {
-                        Ok(value)
-                    }
-                };
-
-                loop {
-                    let chunk =
-                        chunking::get_next_chunk_line_51(instream, &app_options).map_err(|_| {
-                            fast_matrix_market::invalid_mm_line_54("I/O error".to_string())
-                        })?;
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    let chunk_bytes = chunk.as_bytes();
-                    let mut raw_start = 0usize;
-                    while raw_start < chunk_bytes.len() {
-                        let mut raw_end = raw_start;
-                        while raw_end < chunk_bytes.len() && chunk_bytes[raw_end] != b'\n' {
-                            raw_end += 1;
-                        }
-                        if raw_end < chunk_bytes.len() {
-                            raw_end += 1;
-                        }
-                        let raw_line = &chunk[raw_start..raw_end];
-                        raw_start = raw_end;
-                        let bytes = raw_line.as_bytes();
-                        let mut end = bytes.len();
-                        while end > 0
-                            && (bytes[end - 1] == b' '
-                                || bytes[end - 1] == b'\t'
-                                || bytes[end - 1] == b'\r'
-                                || bytes[end - 1] == b'\n')
-                        {
-                            end -= 1;
-                        }
-                        let mut pos = 0usize;
-                        while pos < end
-                            && (bytes[pos] == b' ' || bytes[pos] == b'\t' || bytes[pos] == b'\r')
-                        {
-                            pos += 1;
-                        }
-                        if pos == end {
-                            lc.file_line += bytes.iter().filter(|&&c| c == b'\n').count() as i64;
-                            continue;
-                        }
-                        if lc.element_num >= header.nnz {
-                            return Err(fast_matrix_market::invalid_mm_line_55(
-                                "Too many lines in file (file too long)".to_string(),
-                                lc.file_line + 1,
-                            ));
-                        }
-                        let row_start = pos;
-                        while pos < end
-                            && bytes[pos] != b' '
-                            && bytes[pos] != b'\t'
-                            && bytes[pos] != b'\r'
-                            && bytes[pos] != b'\n'
-                        {
-                            pos += 1;
-                        }
-                        let row_field = &raw_line[row_start..pos];
-                        let row_one = parse_integer_field(row_field).map_err(|_| {
-                            fast_matrix_market::invalid_mm_line_55(
-                                "Invalid integer value.".to_string(),
-                                lc.file_line + 1,
-                            )
-                        })?;
-                        let (row_zero, col_zero) = if header.object == object_type::matrix {
-                            while pos < end
-                                && (bytes[pos] == b' '
-                                    || bytes[pos] == b'\t'
-                                    || bytes[pos] == b'\r')
-                            {
-                                pos += 1;
-                            }
-                            let col_start = pos;
-                            while pos < end
-                                && bytes[pos] != b' '
-                                && bytes[pos] != b'\t'
-                                && bytes[pos] != b'\r'
-                                && bytes[pos] != b'\n'
-                            {
-                                pos += 1;
-                            }
-                            let col_field = &raw_line[col_start..pos];
-                            let col_one = parse_integer_field(col_field).map_err(|_| {
-                                fast_matrix_market::invalid_mm_line_55(
-                                    "Invalid integer value.".to_string(),
-                                    lc.file_line + 1,
-                                )
-                            })?;
-                            if row_one <= 0 || row_one > header.nrows {
-                                return Err(fast_matrix_market::invalid_mm_line_55(
-                                    "Row index out of bounds".to_string(),
-                                    lc.file_line + 1,
-                                ));
-                            }
-                            if col_one <= 0 || col_one > header.ncols {
-                                return Err(fast_matrix_market::invalid_mm_line_55(
-                                    "Column index out of bounds".to_string(),
-                                    lc.file_line + 1,
-                                ));
-                            }
-                            (row_one - 1, col_one - 1)
-                        } else {
-                            if row_one <= 0 || row_one > header.vector_length {
-                                return Err(fast_matrix_market::invalid_mm_line_55(
-                                    "Vector index out of bounds".to_string(),
-                                    lc.file_line + 1,
-                                ));
-                            }
-                            (row_one - 1, 0)
-                        };
-                        while pos < end
-                            && (bytes[pos] == b' ' || bytes[pos] == b'\t' || bytes[pos] == b'\r')
-                        {
-                            pos += 1;
-                        }
-                        let value_start = pos;
-                        while pos < end
-                            && bytes[pos] != b' '
-                            && bytes[pos] != b'\t'
-                            && bytes[pos] != b'\r'
-                            && bytes[pos] != b'\n'
-                        {
-                            pos += 1;
-                        }
-                        if value_start == pos {
-                            return Err(fast_matrix_market::invalid_mm_line_55(
-                                "Invalid floating-point value.".to_string(),
-                                lc.file_line + 1,
-                            ));
-                        }
-                        let value_field = &raw_line[value_start..pos];
-                        let value = read_body::read_real_or_complex_line_193::<f64>(
-                            &[value_field],
-                            header,
-                            &app_options,
-                        )
-                        .map_err(|err| {
-                            fast_matrix_market::invalid_mm_line_55(err.msg, lc.file_line + 1)
-                        })?;
-                        direct_rows[offset] = row_zero;
-                        direct_cols[offset] = col_zero;
-                        direct_values[offset] = value;
-                        offset += 1;
-                        lc.file_line += 1;
-                        lc.element_num += 1;
-                    }
-                }
-                if lc.element_num < header.nnz {
-                    return Err(fast_matrix_market::invalid_mm_line_54(format!(
-                        "Truncated file. Expected another {} lines.",
-                        header.nnz - lc.element_num
-                    )));
-                }
-                let mut values = unsafe {
-                    let mut values = std::mem::ManuallyDrop::new(direct_values);
-                    Vec::from_raw_parts(
-                        values.as_mut_ptr() as *mut V,
-                        values.len(),
-                        values.capacity(),
-                    )
-                };
-                if app_generalize && header.symmetry != symmetry_type::general {
-                    let orig_size = direct_rows.len();
-                    for i in 0..orig_size {
-                        if direct_rows[i] == direct_cols[i] {
-                            continue;
-                        }
-                        direct_rows.push(direct_cols[i]);
-                        direct_cols.push(direct_rows[i]);
-                        let value = values[i].symmetric_value(header.symmetry);
-                        values.push(value);
-                    }
-                }
-                return Ok((direct_rows, direct_cols, values));
-            }
             let mut lc = line_counts {
                 file_line: header.header_line_count,
                 element_num: 0,
             };
             loop {
                 let chunk = chunking::get_next_chunk_line_51(instream, &app_options)
-                    .map_err(|_| fast_matrix_market::invalid_mm_line_54("I/O error".to_string()))?;
+                    .map_err(chunking::read_error)?;
                 if chunk.is_empty() {
                     break;
                 }
                 for raw_line in chunk.split_inclusive('\n') {
                     let bytes = raw_line.as_bytes();
+                    if chunking::is_line_too_long(raw_line) {
+                        return Err(fast_matrix_market::invalid_mm_line_55(
+                            chunking::LINE_TOO_LONG.to_string(),
+                            lc.file_line + 1,
+                        ));
+                    }
                     let mut end = bytes.len();
                     while end > 0
                         && (bytes[end - 1] == b' '
@@ -1767,6 +1168,12 @@ pub mod app_triplet {
                                 lc.file_line + 1,
                             ));
                         }
+                        read_body::check_triangle(header, row_one, col_one).map_err(|msg| {
+                            fast_matrix_market::invalid_mm_line_55(
+                                msg.to_string(),
+                                lc.file_line + 1,
+                            )
+                        })?;
                         (row_one - 1, col_one - 1)
                     } else {
                         if row_one <= 0 || row_one > header.vector_length {
@@ -1877,13 +1284,12 @@ pub mod app_triplet {
             if header.format == format_type::coordinate
                 && (header.symmetry == symmetry_type::general || !app_options.generalize_symmetry)
             {
-                let requested_threads = if app_options.num_threads < 1 {
-                    std::thread::available_parallelism()
-                        .map(|count| count.get())
-                        .unwrap_or(1)
-                } else {
-                    app_options.num_threads as usize
-                };
+                let requested_threads =
+                    thirdparty_task_thread_pool::effective_threads(app_options.num_threads);
+                let shared_header = std::sync::Arc::new(matrix_market_header {
+                    comment: String::new(),
+                    ..header.clone()
+                });
                 let inflight_count = requested_threads.saturating_add(1).max(1);
                 let mut pool =
                     thirdparty_task_thread_pool::task_thread_pool_line_137(requested_threads);
@@ -1902,29 +1308,28 @@ pub mod app_triplet {
 
                 loop {
                     while futures.len() >= inflight_count {
-                        match futures.pop_front().unwrap().recv().unwrap() {
+                        let Some(rx) = futures.pop_front() else {
+                            break;
+                        };
+                        match thirdparty_task_thread_pool::receive(&rx) {
                             Ok((_next_lc, mut chunk_rows, mut chunk_cols, mut chunk_values)) => {
                                 rows.append(&mut chunk_rows);
                                 cols.append(&mut chunk_cols);
                                 values.append(&mut chunk_values);
                             }
                             Err(err) => {
-                                thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
                                 return Err(err);
                             }
                         }
                     }
 
-                    let chunk =
-                        chunking::get_next_chunk_line_51(instream, &app_options).map_err(|_| {
-                            fast_matrix_market::invalid_mm_line_54("I/O error".to_string())
-                        })?;
+                    let chunk = chunking::get_next_chunk_line_51(instream, &app_options)
+                        .map_err(chunking::read_error)?;
                     if chunk.is_empty() {
                         break;
                     }
                     let counted = super::read_body_threads::count_chunk_lines_line_24(chunk);
                     if lc.element_num > header.nnz {
-                        thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
                         return Err(fast_matrix_market::invalid_mm_line_55(
                             "File too long".to_string(),
                             lc.file_line + 1,
@@ -1934,7 +1339,7 @@ pub mod app_triplet {
                     let counts = counted.counts;
                     lc.file_line += counts.file_line;
                     lc.element_num += counts.element_num;
-                    let header_for_task = header.clone();
+                    let header_for_task = std::sync::Arc::clone(&shared_header);
                     let options_for_task = app_options.clone();
                     futures.push_back(thirdparty_task_thread_pool::std_future_r_submit_line_248(
                         &mut pool,
@@ -1987,6 +1392,12 @@ pub mod app_triplet {
                                 let raw_line = &counted.chunk[raw_start..raw_end];
                                 raw_start = raw_end;
                                 let bytes = raw_line.as_bytes();
+                                if chunking::is_line_too_long(raw_line) {
+                                    return Err(fast_matrix_market::invalid_mm_line_55(
+                                        chunking::LINE_TOO_LONG.to_string(),
+                                        line.file_line + 1,
+                                    ));
+                                }
                                 let mut end = bytes.len();
                                 while end > 0
                                     && (bytes[end - 1] == b' '
@@ -2081,6 +1492,13 @@ pub mod app_triplet {
                                             line.file_line + 1,
                                         ));
                                     }
+                                    read_body::check_triangle(&header_for_task, row_one, col_one)
+                                        .map_err(|msg| {
+                                        fast_matrix_market::invalid_mm_line_55(
+                                            msg.to_string(),
+                                            line.file_line + 1,
+                                        )
+                                    })?;
                                     (row_one - 1, col_one - 1)
                                 } else {
                                     if row_one <= 0 || row_one > header_for_task.vector_length {
@@ -2180,14 +1598,13 @@ pub mod app_triplet {
                 }
 
                 while let Some(rx) = futures.pop_front() {
-                    match rx.recv().unwrap() {
+                    match thirdparty_task_thread_pool::receive(&rx) {
                         Ok((_next_lc, mut chunk_rows, mut chunk_cols, mut chunk_values)) => {
                             rows.append(&mut chunk_rows);
                             cols.append(&mut chunk_cols);
                             values.append(&mut chunk_values);
                         }
                         Err(err) => {
-                            thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
                             return Err(err);
                         }
                     }
@@ -2226,15 +1643,7 @@ pub mod app_triplet {
                 cols.push(entry_col);
                 values.push(value);
             }
-            if lc.element_num < header.nnz
-                && !(header.symmetry != symmetry_type::general
-                    && header.format == format_type::array)
-            {
-                return Err(fast_matrix_market::invalid_mm_line_54(format!(
-                    "Truncated file. Expected another {} lines.",
-                    header.nnz - lc.element_num
-                )));
-            }
+            read_body::check_not_truncated(header, lc.element_num)?;
             if app_generalize && header.symmetry != symmetry_type::general {
                 let orig_size = rows.len();
                 for i in 0..orig_size {
@@ -2257,7 +1666,7 @@ pub mod app_triplet {
         let mut col = 0i64;
         loop {
             let chunk = chunking::get_next_chunk_line_51(instream, &app_options)
-                .map_err(|_| fast_matrix_market::invalid_mm_line_54("I/O error".to_string()))?;
+                .map_err(chunking::read_error)?;
             if chunk.is_empty() {
                 break;
             }
@@ -2296,14 +1705,7 @@ pub mod app_triplet {
                 values.push(value);
             }
         }
-        if lc.element_num < header.nnz
-            && !(header.symmetry != symmetry_type::general && header.format == format_type::array)
-        {
-            return Err(fast_matrix_market::invalid_mm_line_54(format!(
-                "Truncated file. Expected another {} lines.",
-                header.nnz - lc.element_num
-            )));
-        }
+        read_body::check_not_truncated(header, lc.element_num)?;
         if app_generalize && header.symmetry != symmetry_type::general {
             let orig_size = rows.len();
             for i in 0..orig_size {
@@ -2357,11 +1759,20 @@ pub mod app_triplet {
             header.field = V::field_type();
         }
         header.format = format_type::coordinate;
-        header::write_header_line_278(os, &header, options.clone())
-            .map_err(|err| err.to_string())?;
-        let lf = formatters::line_formatter_line_20(header, options.clone());
+        formatters::check_indices(&rows, header.nrows)?;
+        formatters::check_indices(&cols, header.ncols)?;
+        super::read_body::validate_body_header(&header).map_err(|err| err.msg)?;
+        formatters::check_values(&values, &header, options)?;
+        if header.symmetry != symmetry_type::general {
+            for (&row, &col) in rows.iter().zip(&cols) {
+                super::read_body::check_triangle(&header, row, col)?;
+            }
+        }
+        let lf = formatters::line_formatter_line_20(header.clone(), options.clone());
         let mut formatter = formatters::triplet_formatter_line_120(lf, rows, cols, values)
             .map_err(|err| err.msg)?;
+        header::write_header_line_278(os, &header, options.clone())
+            .map_err(|err| err.to_string())?;
         let mut chunks = Vec::new();
         while formatters::has_next_line_134(&formatter) {
             let chunk = formatters::next_chunk_line_171(&mut formatter, options);
@@ -2388,15 +1799,49 @@ pub mod app_triplet {
             header.field = V::field_type();
         }
         header.format = format_type::coordinate;
-        header::write_header_line_278(os, &header, options.clone())
-            .map_err(|err| err.to_string())?;
-        let lf = formatters::line_formatter_line_20(header, options.clone());
+        let (num_major, num_minor) = if is_csr {
+            (header.nrows, header.ncols)
+        } else {
+            (header.ncols, header.nrows)
+        };
+        formatters::check_indices(&indices, num_minor)?;
+        super::read_body::validate_body_header(&header).map_err(|err| err.msg)?;
+        formatters::check_values(&values, &header, options)?;
+        if indptr.len().checked_sub(1) != usize::try_from(num_major).ok() {
+            return Err("Pointer range does not match matrix dimensions.".to_string());
+        }
+        let lf = formatters::line_formatter_line_20(header.clone(), options.clone());
         let mut formatter = formatters::csc_formatter_line_202(lf, indptr, indices, values, is_csr)
             .map_err(|err| err.msg)?;
+        if header.symmetry != symmetry_type::general {
+            // The pointers were validated by the formatter.
+            for (major, range) in formatter.ptrs.windows(2).enumerate() {
+                for &minor in &formatter.inds[range[0]..range[1]] {
+                    let (row, col) = if is_csr {
+                        (major as i64, minor)
+                    } else {
+                        (minor, major as i64)
+                    };
+                    super::read_body::check_triangle(&header, row, col)?;
+                }
+            }
+        }
+        header::write_header_line_278(os, &header, options.clone())
+            .map_err(|err| err.to_string())?;
         let mut chunks = Vec::new();
         while formatters::has_next_line_221(&formatter) {
-            let chunk = formatters::next_chunk_line_282(&mut formatter, options);
-            chunks.push(formatters::operator_line_238(&chunk));
+            let columns = formatters::next_columns(&mut formatter, options);
+            let mut chunk = String::new();
+            formatters::format_csc_columns(
+                &formatter.line_formatter,
+                &formatter.ptrs,
+                columns,
+                &formatter.inds,
+                &formatter.values,
+                formatter.transpose,
+                &mut chunk,
+            );
+            chunks.push(chunk);
         }
         write_body::write_body_line_66(os, &chunks, options).map_err(|err| err.to_string())
     }
@@ -2417,7 +1862,8 @@ pub mod app_user_type_string {
         while pos < bytes.len() && bytes[pos] != b'\n' {
             pos += 1;
         }
-        (pos, s[field_start..pos].to_string())
+        // Empty if the starting position is not valid.
+        (pos, s.get(field_start..pos).unwrap_or("").to_string())
     }
 
     /// Translation of `negate` at `fast_matrix_market/include/fast_matrix_market/app/user_type_string.hpp:57`.
@@ -2446,6 +1892,29 @@ pub mod chunking {
     use super::Placeholder;
     use std::io::{BufRead, Read};
 
+    /// Line length limit of the Matrix Market standard. Not applied to comments.
+    pub const MAX_LINE_LENGTH: usize = 1024;
+    pub(crate) const LINE_TOO_LONG: &str = "Line is longer than 1024 characters.";
+
+    /// Whether a line, which may include its line ending, exceeds the limit.
+    #[inline]
+    pub(crate) fn is_line_too_long(line: &str) -> bool {
+        line.len() > MAX_LINE_LENGTH && {
+            let line = line.strip_suffix('\n').unwrap_or(line);
+            line.strip_suffix('\r').unwrap_or(line).len() > MAX_LINE_LENGTH
+        }
+    }
+
+    pub(crate) fn read_error(err: std::io::Error) -> super::fast_matrix_market::invalid_mm {
+        super::fast_matrix_market::invalid_mm_line_54(
+            if err.kind() == std::io::ErrorKind::InvalidData {
+                err.to_string()
+            } else {
+                "I/O error".to_string()
+            },
+        )
+    }
+
     /// Translation of `get_next_chunk` at `fast_matrix_market/include/fast_matrix_market/chunking.hpp:11`.
     pub fn get_next_chunk_line_11<R: BufRead>(
         chunk: &mut String,
@@ -2457,30 +1926,36 @@ pub mod chunking {
         let chunk_size = options.chunk_size_bytes.max(0) as usize;
         let bytes_to_read = chunk_size.saturating_sub(CHUNK_EXTRA);
 
+        // The chunk size is only a target, so do not let a huge value force a huge allocation.
+        let mut buf = Vec::with_capacity(bytes_to_read.min(1 << 20) + CHUNK_EXTRA);
         if bytes_to_read > 0 {
-            let mut buf = vec![0u8; bytes_to_read];
-            let mut num_read = 0usize;
-            while num_read < bytes_to_read {
-                let n = instream.read(&mut buf[num_read..])?;
-                if n == 0 {
-                    break;
-                }
-                num_read += n;
-            }
-            chunk.push_str(&String::from_utf8_lossy(&buf[..num_read]));
-            if num_read == 0 || num_read < bytes_to_read || chunk.ends_with('\n') {
-                return Ok(());
+            instream
+                .by_ref()
+                .take(bytes_to_read as u64)
+                .read_to_end(&mut buf)?;
+        }
+        if buf.len() == bytes_to_read && buf.last() != Some(&b'\n') {
+            // Room for a line of maximum length and its CRLF.
+            let limit = MAX_LINE_LENGTH + 2;
+            let num_read = instream
+                .by_ref()
+                .take(limit as u64)
+                .read_until(b'\n', &mut buf)?;
+            if num_read == limit && !buf.ends_with(b"\n") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    LINE_TOO_LONG,
+                ));
             }
         }
-
-        let mut suffix = String::new();
-        let bytes = instream.read_line(&mut suffix)?;
-        if bytes > 0 && !suffix.ends_with('\n') {
-            chunk.push_str(&suffix);
-        } else {
-            chunk.push_str(&suffix);
-        }
+        *chunk = into_string_lossy(buf);
         Ok(())
+    }
+
+    /// Invalid UTF-8 is replaced, so it is accepted in comments and rejected by the field parsers.
+    pub(crate) fn into_string_lossy(bytes: Vec<u8>) -> String {
+        String::from_utf8(bytes)
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
     }
 
     /// Translation of `get_next_chunk` at `fast_matrix_market/include/fast_matrix_market/chunking.hpp:51`.
@@ -2730,6 +2205,20 @@ pub mod fast_matrix_market {
 pub mod field_conv {
     use super::Placeholder;
 
+    /// Largest supported precision. Far more digits than an `f64` holds, but few enough that a line
+    /// with a complex value stays within the line length limit of the standard.
+    const MAX_PRECISION: i32 = 400;
+
+    pub(crate) fn clamp_precision(precision: i64) -> i32 {
+        precision.clamp(-1, MAX_PRECISION as i64) as i32
+    }
+
+    /// `s[..end]`, or an error if `end` splits a character. `end` may exceed the length.
+    fn prefix(s: &str, end: usize) -> Result<&str, String> {
+        s.get(..end.min(s.len()))
+            .ok_or_else(|| "Invalid position.".to_string())
+    }
+
     /// Translation of `skip_spaces` at `fast_matrix_market/include/fast_matrix_market/field_conv.hpp:34`.
     pub fn skip_spaces_line_34(s: &str, mut pos: usize) -> usize {
         let bytes = s.as_bytes();
@@ -2773,7 +2262,7 @@ pub mod field_conv {
         pos: usize,
         end: usize,
     ) -> Result<(usize, i64), String> {
-        read_int_line_140(&s[..end.min(s.len())], pos)
+        read_int_line_140(prefix(s, end)?, pos)
     }
 
     /// Translation of `read_int_fallback` at `fast_matrix_market/include/fast_matrix_market/field_conv.hpp:85`.
@@ -2782,7 +2271,7 @@ pub mod field_conv {
         pos: usize,
         end: usize,
     ) -> Result<(usize, i64), String> {
-        let bounded = &s[..end.min(s.len())];
+        let bounded = prefix(s, end)?;
         let mut next = pos;
         let bytes = bounded.as_bytes();
         while next < bytes.len()
@@ -2805,7 +2294,7 @@ pub mod field_conv {
         end: usize,
     ) -> Result<(usize, u64), String> {
         let mut next = pos;
-        let bounded = &s[..end.min(s.len())];
+        let bounded = prefix(s, end)?;
         let bytes = bounded.as_bytes();
         while next < bytes.len()
             && (bytes[next] == b' '
@@ -2882,7 +2371,7 @@ pub mod field_conv {
         end: usize,
         throw_out_of_range: bool,
     ) -> Result<(usize, f64), String> {
-        let bounded = &s[..end.min(s.len())];
+        let bounded = prefix(s, end)?;
         let (next, value) = read_float_fallback_line_196(bounded, pos)?;
         if throw_out_of_range && value.is_infinite() {
             let token = &bounded.as_bytes()[pos..next];
@@ -2918,7 +2407,7 @@ pub mod field_conv {
         end: usize,
         throw_out_of_range: bool,
     ) -> Result<(usize, f64), String> {
-        let bounded = &s[..end.min(s.len())];
+        let bounded = prefix(s, end)?;
         let (next, value) = read_float_fallback_line_196(bounded, pos)?;
         if throw_out_of_range && value.is_infinite() {
             let token = &bounded.as_bytes()[pos..next];
@@ -2949,6 +2438,9 @@ pub mod field_conv {
 
     /// Translation of `read_float_fallback` at `fast_matrix_market/include/fast_matrix_market/field_conv.hpp:196`.
     pub fn read_float_fallback_line_196(s: &str, pos: usize) -> Result<(usize, f64), String> {
+        if pos > s.len() {
+            return Err("Invalid position.".to_string());
+        }
         let bytes = s.as_bytes();
         let mut end = pos;
         while end < bytes.len()
@@ -3087,7 +2579,7 @@ pub mod field_conv {
         end: usize,
         throw_out_of_range: bool,
     ) -> Result<(usize, f64), String> {
-        let bounded = &s[..end.min(s.len())];
+        let bounded = prefix(s, end)?;
         let (next, value) = read_float_fallback_line_280(bounded, pos)?;
         if throw_out_of_range && value.is_infinite() {
             let token = &bounded.as_bytes()[pos..next];
@@ -3212,7 +2704,7 @@ pub mod field_conv {
             if !value.is_finite() {
                 return value.to_string();
             }
-            let significant = precision.max(1) as usize;
+            let significant = precision.clamp(1, MAX_PRECISION) as usize;
             if value == 0.0 {
                 return "0".to_string();
             }
@@ -3232,7 +2724,8 @@ pub mod field_conv {
                     let exponent_value = exponent.parse::<i32>().unwrap_or(0);
                     scientific = format!("{mantissa}e{exponent_value:+}");
                 }
-                scientific
+                // Already trimmed. The exponent's zeros are significant.
+                return scientific;
             } else {
                 let decimals = (significant as i32 - exponent - 1).max(0) as usize;
                 format!("{value:.decimals$}")
@@ -3273,7 +2766,11 @@ pub mod field_conv {
             } else {
                 precision
             };
-            format!("{:.*e}", adjusted.max(0) as usize, value as f64)
+            format!(
+                "{:.*e}",
+                adjusted.clamp(0, MAX_PRECISION) as usize,
+                value as f64
+            )
         };
         if precision < 0 && ret.ends_with("E0") {
             ret.truncate(ret.len() - 2);
@@ -3294,7 +2791,7 @@ pub mod field_conv {
             } else {
                 precision
             };
-            format!("{:.*e}", adjusted.max(0) as usize, value)
+            format!("{:.*e}", adjusted.clamp(0, MAX_PRECISION) as usize, value)
         };
         if precision < 0 && ret.ends_with("E0") {
             ret.truncate(ret.len() - 2);
@@ -3535,20 +3032,20 @@ pub mod formatters {
             return array_matrix_line_52(lf, row, col, val);
         }
         let mut line = String::new();
-        line.push_str(&field_conv::int_to_string_line_367(row + 1));
+        line.push_str(&field_conv::int_to_string_line_367(row.saturating_add(1)));
         line.push(' ');
-        line.push_str(&field_conv::int_to_string_line_367(col + 1));
+        line.push_str(&field_conv::int_to_string_line_367(col.saturating_add(1)));
         if lf.header.field != field_type::pattern {
             line.push(' ');
             if val.len() == 2 {
                 line.push_str(&field_conv::value_to_string_line_630(
                     (val[0], val[1]),
-                    lf.options.precision as i32,
+                    field_conv::clamp_precision(lf.options.precision),
                 ));
             } else if let Some(value) = val.first() {
                 line.push_str(&field_conv::value_to_string_line_601(
                     *value,
-                    lf.options.precision as i32,
+                    field_conv::clamp_precision(lf.options.precision),
                 ));
             }
         }
@@ -3558,7 +3055,7 @@ pub mod formatters {
 
     /// Translation of `coord_matrix_pattern` at `fast_matrix_market/include/fast_matrix_market/formatters.hpp:42`.
     pub fn coord_matrix_pattern_line_42(row: i64, col: i64) -> String {
-        format!("{} {}\n", row + 1, col + 1)
+        format!("{} {}\n", row.saturating_add(1), col.saturating_add(1))
     }
 
     /// Translation of `array_matrix` at `fast_matrix_market/include/fast_matrix_market/formatters.hpp:52`.
@@ -3572,11 +3069,14 @@ pub mod formatters {
             }
         }
         let mut ret = if val.len() == 2 {
-            field_conv::value_to_string_line_630((val[0], val[1]), lf.options.precision as i32)
+            field_conv::value_to_string_line_630(
+                (val[0], val[1]),
+                field_conv::clamp_precision(lf.options.precision),
+            )
         } else {
             field_conv::value_to_string_line_601(
                 *val.first().unwrap_or(&0.0),
-                lf.options.precision as i32,
+                field_conv::clamp_precision(lf.options.precision),
             )
         };
         ret.push('\n');
@@ -3599,18 +3099,18 @@ pub mod formatters {
         val: &[f64],
     ) -> String {
         let mut line = String::new();
-        line.push_str(&field_conv::int_to_string_line_367(row + 1));
+        line.push_str(&field_conv::int_to_string_line_367(row.saturating_add(1)));
         if lf.header.field != field_type::pattern {
             line.push(' ');
             if val.len() == 2 {
                 line.push_str(&field_conv::value_to_string_line_630(
                     (val[0], val[1]),
-                    lf.options.precision as i32,
+                    field_conv::clamp_precision(lf.options.precision),
                 ));
             } else if let Some(value) = val.first() {
                 line.push_str(&field_conv::value_to_string_line_601(
                     *value,
-                    lf.options.precision as i32,
+                    field_conv::clamp_precision(lf.options.precision),
                 ));
             }
         }
@@ -3620,7 +3120,7 @@ pub mod formatters {
 
     /// Translation of `coord_matrix_pattern` at `fast_matrix_market/include/fast_matrix_market/formatters.hpp:94`.
     pub fn coord_matrix_pattern_line_94(row: i64, _col: i64) -> String {
-        format!("{}\n", row + 1)
+        format!("{}\n", row.saturating_add(1))
     }
 
     /// Translation of `triplet_formatter` at `fast_matrix_market/include/fast_matrix_market/formatters.hpp:120`.
@@ -3689,7 +3189,7 @@ pub mod formatters {
         options: &write_options,
     ) -> chunk<V> {
         let chunk_size = std::cmp::min(
-            options.chunk_size_values.max(0) as usize,
+            options.chunk_size_values.max(1) as usize,
             formatter.rows.len().saturating_sub(formatter.cursor),
         );
         let start = formatter.cursor;
@@ -3723,6 +3223,14 @@ pub mod formatters {
         if !values.is_empty() && inds.len() != values.len() {
             return Err(super::fast_matrix_market::invalid_argument_line_77(
                 "Index and value ranges must have equal length.".to_string(),
+            ));
+        }
+        if ptrs.first() != Some(&0)
+            || ptrs.last() != Some(&inds.len())
+            || ptrs.windows(2).any(|pair| pair[0] > pair[1])
+        {
+            return Err(super::fast_matrix_market::invalid_argument_line_77(
+                "Pointer range must ascend from zero to the number of indices.".to_string(),
             ));
         }
         let num_columns = ptrs.len() - 1;
@@ -3767,29 +3275,44 @@ pub mod formatters {
     /// Translation of `operator()` at `fast_matrix_market/include/fast_matrix_market/formatters.hpp:238`.
     pub fn operator_line_238<V: write_value_type>(c: &chunk_line_225<V>) -> String {
         let mut out = String::new();
-        for column_number in c.ptr_iter..c.ptr_end {
-            let row_start = c.ptrs[column_number];
-            let row_end = c.ptrs[column_number + 1];
+        format_csc_columns(
+            &c.line_formatter,
+            &c.ptrs,
+            c.ptr_iter..c.ptr_end,
+            &c.inds,
+            &c.values,
+            c.transpose,
+            &mut out,
+        );
+        out
+    }
+
+    pub(crate) fn format_csc_columns<V: write_value_type>(
+        lf: &line_formatter,
+        ptrs: &[usize],
+        columns: std::ops::Range<usize>,
+        inds: &[i64],
+        values: &[V],
+        transpose: bool,
+        out: &mut String,
+    ) {
+        for column_number in columns {
+            let row_start = ptrs[column_number];
+            let row_end = ptrs[column_number + 1];
             for idx in row_start..row_end {
-                let mut lf_row = c.inds[idx];
+                let mut lf_row = inds[idx];
                 let mut lf_col = column_number as i64;
-                if c.transpose {
+                if transpose {
                     std::mem::swap(&mut lf_row, &mut lf_col);
                 }
-                if V::is_pattern() || c.values.is_empty() {
+                if V::is_pattern() || values.is_empty() {
                     out.push_str(&coord_matrix_pattern_line_42(lf_row, lf_col));
                 } else {
-                    let value = c.values[idx].as_fields();
-                    out.push_str(&coord_matrix_line_23(
-                        &c.line_formatter,
-                        lf_row,
-                        lf_col,
-                        &value,
-                    ));
+                    let value = values[idx].as_fields();
+                    out.push_str(&coord_matrix_line_23(lf, lf_row, lf_col, &value));
                 }
             }
         }
-        out
     }
 
     /// Translation of `next_chunk` at `fast_matrix_market/include/fast_matrix_market/formatters.hpp:282`.
@@ -3797,21 +3320,80 @@ pub mod formatters {
         formatter: &mut csc_formatter<V>,
         options: &write_options,
     ) -> chunk_line_225<V> {
-        let mut num_columns =
-            (options.chunk_size_values as f64 / formatter.nnz_per_column + 1.0) as usize;
-        num_columns = num_columns.min(formatter.ptrs.len().saturating_sub(formatter.ptr_iter + 1));
-        let ptr_end = formatter.ptr_iter + num_columns;
-        let c = chunk_line_227(
+        let columns = next_columns(formatter, options);
+        chunk_line_227(
             formatter.line_formatter.clone(),
             formatter.ptrs.clone(),
-            formatter.ptr_iter,
-            ptr_end,
+            columns.start,
+            columns.end,
             formatter.inds.clone(),
             formatter.values.clone(),
             formatter.transpose,
-        );
-        formatter.ptr_iter = ptr_end;
-        c
+        )
+    }
+
+    /// Advance past the next chunk of columns, always at least one if any remain.
+    pub(crate) fn next_columns<V>(
+        formatter: &mut csc_formatter<V>,
+        options: &write_options,
+    ) -> std::ops::Range<usize> {
+        let mut num_columns =
+            (options.chunk_size_values as f64 / formatter.nnz_per_column + 1.0) as usize;
+        num_columns = num_columns
+            .max(1)
+            .min(formatter.ptrs.len().saturating_sub(formatter.ptr_iter + 1));
+        let start = formatter.ptr_iter;
+        formatter.ptr_iter += num_columns;
+        start..formatter.ptr_iter
+    }
+
+    /// Check that every value can be written as the header's field type.
+    pub(crate) fn check_values<V: write_value_type>(
+        values: &[V],
+        header: &matrix_market_header,
+        options: &write_options,
+    ) -> Result<(), String> {
+        if header.field == field_type::pattern {
+            return Ok(());
+        }
+        values
+            .iter()
+            .try_for_each(|value| check_fields(&value.as_fields(), header, options))
+    }
+
+    pub(crate) fn check_fields(
+        fields: &[f64],
+        header: &matrix_market_header,
+        options: &write_options,
+    ) -> Result<(), String> {
+        let expected_len = match header.field {
+            field_type::pattern => return Ok(()),
+            field_type::complex => 2,
+            _ => 1,
+        };
+        if fields.len() != expected_len {
+            return Err("Value does not match the field type of the header.".to_string());
+        }
+        if header.field == field_type::integer || header.field == field_type::unsigned_integer {
+            // Check the text, because a low precision would give an exponent.
+            let text = field_conv::value_to_string_line_601(
+                fields[0],
+                field_conv::clamp_precision(options.precision),
+            );
+            if !super::read_body::is_integer(&text, header.field) {
+                return Err("Value is not an integer.".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that zero-based indices are inside a dimension.
+    pub(crate) fn check_indices(indices: &[i64], len: i64) -> Result<(), String> {
+        if indices.iter().all(|index| (0..len).contains(index)) {
+            Ok(())
+        } else {
+            Err("Index out of matrix bounds.".to_string())
+        }
     }
 
     /// Translation of `array_formatter` at `fast_matrix_market/include/fast_matrix_market/formatters.hpp:314`.
@@ -3834,7 +3416,7 @@ pub mod formatters {
 
     /// Translation of `has_next` at `fast_matrix_market/include/fast_matrix_market/formatters.hpp:317`.
     pub fn has_next_line_317<V>(formatter: &array_formatter<V>) -> bool {
-        formatter.cur_col != formatter.ncols
+        formatter.nrows > 0 && formatter.cur_col < formatter.ncols
     }
 
     /// Translation of `chunk` at `fast_matrix_market/include/fast_matrix_market/formatters.hpp:323`.
@@ -3859,23 +3441,43 @@ pub mod formatters {
     /// Translation of `operator()` at `fast_matrix_market/include/fast_matrix_market/formatters.hpp:326`.
     pub fn operator_line_326<V: write_value_type>(c: &chunk_line_321<V>) -> String {
         let mut out = String::new();
-        for row in 0..c.nrows {
-            let offset = if c.order == storage_order::row_major {
-                row * c.ncols + c.cur_col
+        format_array_column(
+            &c.line_formatter,
+            &c.values,
+            c.order,
+            c.nrows,
+            c.ncols,
+            c.cur_col,
+            &mut out,
+        );
+        out
+    }
+
+    /// Index of a dense element, if representable.
+    fn dense_offset(major: i64, minor_len: i64, minor: i64) -> Option<usize> {
+        let offset = major.checked_mul(minor_len)?.checked_add(minor)?;
+        usize::try_from(offset).ok()
+    }
+
+    pub(crate) fn format_array_column<V: write_value_type>(
+        lf: &line_formatter,
+        values: &[V],
+        order: storage_order,
+        nrows: i64,
+        ncols: i64,
+        col: i64,
+        out: &mut String,
+    ) {
+        for row in 0..nrows {
+            let offset = if order == storage_order::row_major {
+                dense_offset(row, ncols, col)
             } else {
-                c.cur_col * c.nrows + row
+                dense_offset(col, nrows, row)
             };
-            if let Some(value) = c.values.get(offset as usize) {
-                let value = value.as_fields();
-                out.push_str(&array_matrix_line_52(
-                    &c.line_formatter,
-                    row,
-                    c.cur_col,
-                    &value,
-                ));
+            if let Some(value) = offset.and_then(|offset| values.get(offset)) {
+                out.push_str(&array_matrix_line_52(lf, row, col, &value.as_fields()));
             }
         }
-        out
     }
 
     /// Translation of `next_chunk` at `fast_matrix_market/include/fast_matrix_market/formatters.hpp:351`.
@@ -3913,7 +3515,7 @@ pub mod formatters {
 
     /// Translation of `has_next` at `fast_matrix_market/include/fast_matrix_market/formatters.hpp:375`.
     pub fn has_next_line_375<V>(formatter: &dense_2d_call_formatter<V>) -> bool {
-        formatter.col_iter < formatter.ncols
+        formatter.nrows > 0 && formatter.col_iter < formatter.ncols
     }
 
     /// Translation of `chunk` at `fast_matrix_market/include/fast_matrix_market/formatters.hpp:381`.
@@ -3940,7 +3542,9 @@ pub mod formatters {
         let mut out = String::new();
         for col in c.col_iter..c.col_end {
             for row in 0..c.nrows {
-                if let Some(value) = c.values.get((row * c.ncols + col) as usize) {
+                if let Some(value) =
+                    dense_offset(row, c.ncols, col).and_then(|offset| c.values.get(offset))
+                {
                     let value = value.as_fields();
                     out.push_str(&array_matrix_line_52(&c.line_formatter, row, col, &value));
                 }
@@ -3954,7 +3558,9 @@ pub mod formatters {
         formatter: &mut dense_2d_call_formatter<V>,
         options: &write_options,
     ) -> chunk_line_379<V> {
-        let num_columns = ((options.chunk_size_values as f64 / formatter.nrows as f64) as i64 + 1)
+        let num_columns = ((options.chunk_size_values.max(1) as f64 / formatter.nrows as f64)
+            as i64)
+            .saturating_add(1)
             .min(formatter.ncols - formatter.col_iter);
         let col_end = formatter.col_iter + num_columns;
         let c = chunk_line_381(
@@ -4016,19 +3622,25 @@ pub mod header {
         header: &matrix_market_header,
         options: read_options,
     ) -> Result<i64, fast_matrix_market::fmm_error> {
+        let too_large =
+            || fast_matrix_market::fmm_error_line_40("Matrix is too large.".to_string());
         if header.object == object_type::vector {
             return Ok(header.nnz);
         }
 
         if header.format == format_type::coordinate {
             if header.symmetry != symmetry_type::general && options.generalize_symmetry {
-                return Ok(2 * header.nnz);
+                return header.nnz.checked_mul(2).ok_or_else(too_large);
             }
             return Ok(header.nnz);
         }
 
         let diag_count = header.nrows;
-        let off_diag_count = header.nrows * header.ncols - diag_count;
+        let off_diag_count = header
+            .nrows
+            .checked_mul(header.ncols)
+            .and_then(|count| count.checked_sub(diag_count))
+            .ok_or_else(too_large)?;
         let off_diag_half = off_diag_count / 2;
 
         if options.generalize_symmetry {
@@ -4087,6 +3699,14 @@ pub mod header {
         ))
     }
 
+    fn read_line_lossy<R: BufRead>(instream: &mut R, line: &mut String) -> std::io::Result<usize> {
+        let mut bytes = std::mem::take(line).into_bytes();
+        bytes.clear();
+        let num_read = instream.read_until(b'\n', &mut bytes)?;
+        *line = chunking::into_string_lossy(bytes);
+        Ok(num_read)
+    }
+
     /// Translation of `read_header` at `fast_matrix_market/include/fast_matrix_market/header.hpp:166`.
     pub fn read_header_line_166<R: BufRead>(
         instream: &mut R,
@@ -4095,7 +3715,7 @@ pub mod header {
         let mut lines_read = 0i64;
         let mut line = String::new();
 
-        instream.read_line(&mut line).map_err(|_| {
+        read_line_lossy(instream, &mut line).map_err(|_| {
             fast_matrix_market::invalid_mm_line_55(
                 "Not a Matrix Market file. Missing banner.".to_string(),
                 1,
@@ -4170,7 +3790,7 @@ pub mod header {
 
         loop {
             line.clear();
-            let bytes = instream.read_line(&mut line).map_err(|_| {
+            let bytes = read_line_lossy(instream, &mut line).map_err(|_| {
                 fast_matrix_market::invalid_mm_line_55(
                     "Invalid MatrixMarket header: Premature EOF".to_string(),
                     lines_read + 1,
@@ -4224,6 +3844,12 @@ pub mod header {
                 })?;
                 pos = next_pos;
                 header.nnz = nnz;
+                if header.nnz < 0 {
+                    return Err(fast_matrix_market::invalid_mm_line_55(
+                        "Vector NNZ can't be negative.".to_string(),
+                        lines_read,
+                    ));
+                }
             } else {
                 header.nnz = header.vector_length;
             }
@@ -4281,7 +3907,12 @@ pub mod header {
                     ));
                 }
             } else {
-                header.nnz = header.nrows * header.ncols;
+                header.nnz = header.nrows.checked_mul(header.ncols).ok_or_else(|| {
+                    fast_matrix_market::invalid_mm_line_55(
+                        "Matrix dimensions are too large.".to_string(),
+                        lines_read,
+                    )
+                })?;
             }
             let expected_length = if header.format == format_type::coordinate {
                 3
@@ -4365,7 +3996,30 @@ pub mod header {
 }
 
 pub mod parse_handlers {
+    use super::fast_matrix_market::{invalid_argument, invalid_argument_line_77};
     use super::types::storage_order;
+
+    /// Index of a dense element, or an error if it is outside the matrix.
+    fn dense_offset(
+        row: i64,
+        col: i64,
+        nrows: i64,
+        ncols: i64,
+        order: storage_order,
+    ) -> Result<usize, invalid_argument> {
+        let offset = if !(0..nrows).contains(&row) || !(0..ncols).contains(&col) {
+            None
+        } else if order == storage_order::row_major {
+            row.checked_mul(ncols)
+                .and_then(|start| start.checked_add(col))
+        } else {
+            col.checked_mul(nrows)
+                .and_then(|start| start.checked_add(row))
+        };
+        offset
+            .and_then(|offset| usize::try_from(offset).ok())
+            .ok_or_else(|| invalid_argument_line_77("Index out of matrix bounds.".to_string()))
+    }
 
     pub trait dense_parse_value: Clone + Default {
         fn add_assign_value(&mut self, value: &Self);
@@ -4770,7 +4424,7 @@ pub mod parse_handlers {
             flags: 3,
             nrows,
             ncols,
-            values: vec![V::default(); (nrows * ncols).max(0) as usize],
+            values: vec![V::default(); super::limits::dense_len(nrows, ncols).unwrap_or(0)],
         }
     }
 
@@ -4780,12 +4434,19 @@ pub mod parse_handlers {
         row: i64,
         col: i64,
         value: V,
-    ) {
-        let offset = (row * handler.ncols + col) as usize;
+    ) -> Result<(), invalid_argument> {
+        let offset = dense_offset(
+            row,
+            col,
+            handler.nrows,
+            handler.ncols,
+            storage_order::row_major,
+        )?;
         if offset >= handler.values.len() {
             handler.values.resize(offset + 1, V::default());
         }
         handler.values[offset].add_assign_value(&value);
+        Ok(())
     }
 
     /// Translation of `get_chunk_handler` at `fast_matrix_market/include/fast_matrix_market/parse_handlers.hpp:235`.
@@ -4818,16 +4479,13 @@ pub mod parse_handlers {
         row: i64,
         col: i64,
         value: V,
-    ) {
-        let offset = if handler.order == storage_order::row_major {
-            row * handler.ncols + col
-        } else {
-            col * handler.nrows + row
-        } as usize;
+    ) -> Result<(), invalid_argument> {
+        let offset = dense_offset(row, col, handler.nrows, handler.ncols, handler.order)?;
         if offset >= handler.values.len() {
             handler.values.resize(offset + 1, V::default());
         }
         handler.values[offset].add_assign_value(&value);
+        Ok(())
     }
 
     /// Translation of `get_chunk_handler` at `fast_matrix_market/include/fast_matrix_market/parse_handlers.hpp:266`.
@@ -5037,6 +4695,11 @@ pub mod read_body {
                         "Invalid floating-point value.".to_string(),
                     )
                 })?;
+            if next != field.len() {
+                return Err(fast_matrix_market::invalid_mm_line_54(
+                    "Invalid floating-point value.".to_string(),
+                ));
+            }
             if options.float_out_of_range_behavior == out_of_range_behavior::ThrowOutOfRange
                 && value.is_infinite()
             {
@@ -5085,6 +4748,13 @@ pub mod read_body {
                     "Invalid floating-point value.".to_string(),
                 ));
             }
+            if (header.field == field_type::integer || header.field == field_type::unsigned_integer)
+                && !is_integer(fields[0], header.field)
+            {
+                return Err(fast_matrix_market::invalid_mm_line_54(
+                    "Invalid integer value.".to_string(),
+                ));
+            }
             let value = parse_float(fields[0])?;
             Ok(V::real_value(value))
         }
@@ -5101,6 +4771,12 @@ pub mod read_body {
         let mut entries = Vec::new();
         for raw_line in chunk.split_inclusive('\n') {
             let bytes = raw_line.as_bytes();
+            if chunking::is_line_too_long(raw_line) {
+                return Err(fast_matrix_market::invalid_mm_line_55(
+                    chunking::LINE_TOO_LONG.to_string(),
+                    line.file_line + 1,
+                ));
+            }
             let mut end = bytes.len();
             while end > 0
                 && (bytes[end - 1] == b' '
@@ -5183,6 +4859,9 @@ pub mod read_body {
                     line.file_line + 1,
                 ));
             }
+            check_triangle(header, row_one, col_one).map_err(|msg| {
+                fast_matrix_market::invalid_mm_line_55(msg.to_string(), line.file_line + 1)
+            })?;
             let row = row_one - 1;
             let col = col_one - 1;
             let value = if header.field == field_type::pattern {
@@ -5262,6 +4941,12 @@ pub mod read_body {
         let mut entries = Vec::new();
         for raw_line in chunk.split_inclusive('\n') {
             let trimmed = raw_line.trim_matches([' ', '\t', '\r', '\n']);
+            if chunking::is_line_too_long(raw_line) {
+                return Err(fast_matrix_market::invalid_mm_line_55(
+                    chunking::LINE_TOO_LONG.to_string(),
+                    line.file_line + 1,
+                ));
+            }
             if trimmed.is_empty() {
                 line.file_line += raw_line.bytes().filter(|&c| c == b'\n').count() as i64;
                 continue;
@@ -5335,11 +5020,17 @@ pub mod read_body {
         }
         for raw_line in chunk.split_inclusive('\n') {
             let trimmed = raw_line.trim_matches([' ', '\t', '\r', '\n']);
+            if chunking::is_line_too_long(raw_line) {
+                return Err(fast_matrix_market::invalid_mm_line_55(
+                    chunking::LINE_TOO_LONG.to_string(),
+                    line.file_line + 1,
+                ));
+            }
             if trimmed.is_empty() {
                 line.file_line += raw_line.bytes().filter(|&c| c == b'\n').count() as i64;
                 continue;
             }
-            if *col >= header.ncols {
+            if *row >= header.nrows || *col >= header.ncols {
                 return Err(fast_matrix_market::invalid_mm_line_55(
                     "Too many values in array (file too long)".to_string(),
                     line.file_line + 1,
@@ -5370,7 +5061,7 @@ pub mod read_body {
                     *row = 0;
                 } else {
                     *row = *col;
-                    if header.symmetry == symmetry_type::skew_symmetric && *row < header.nrows - 1 {
+                    if header.symmetry == symmetry_type::skew_symmetric {
                         *row += 1;
                     }
                 }
@@ -5379,6 +5070,86 @@ pub mod read_body {
             line.element_num += 1;
         }
         Ok((line, entries))
+    }
+
+    /// Reject headers whose body cannot be represented, or would yield out of bounds indices.
+    pub(crate) fn validate_body_header(header: &matrix_market_header) -> Result<(), invalid_mm> {
+        let msg = if header.nrows < 0 || header.ncols < 0 || header.nnz < 0 {
+            "Matrix dimensions can't be negative."
+        } else if header.format == format_type::array && header.field == field_type::pattern {
+            "Array matrices may not be pattern."
+        } else if header.symmetry == symmetry_type::general {
+            return Ok(());
+        } else if header.object == object_type::vector {
+            "Vectors cannot have symmetry."
+        } else if header.nrows != header.ncols {
+            "Matrices with symmetry must be square."
+        } else if header.symmetry == symmetry_type::hermitian && header.field != field_type::complex
+        {
+            "Hermitian matrices must be complex."
+        } else if header.symmetry == symmetry_type::skew_symmetric
+            && header.field == field_type::pattern
+        {
+            "Pattern matrices may not be skew-symmetric."
+        } else {
+            return Ok(());
+        };
+        Err(fast_matrix_market::invalid_mm_line_54(msg.to_string()))
+    }
+
+    /// Whether text is a decimal integer, non-negative for `unsigned_integer`.
+    #[inline]
+    pub(crate) fn is_integer(text: &str, field: field_type) -> bool {
+        let digits = match text.as_bytes() {
+            [b'+', rest @ ..] => rest,
+            [b'-', rest @ ..] if field == field_type::integer => rest,
+            all => all,
+        };
+        !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
+    }
+
+    /// Check that an entry is in the triangle that files with symmetry may store.
+    #[inline]
+    pub(crate) fn check_triangle(
+        header: &matrix_market_header,
+        row: i64,
+        col: i64,
+    ) -> Result<(), &'static str> {
+        if header.symmetry == symmetry_type::general || row > col {
+            Ok(())
+        } else if row < col {
+            Err("Matrices with symmetry may only list entries on or below the diagonal.")
+        } else if header.symmetry == symmetry_type::skew_symmetric {
+            Err("Skew-symmetric matrices may not list diagonal entries.")
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Check that the body had as many elements as the header promised.
+    pub(crate) fn check_not_truncated(
+        header: &matrix_market_header,
+        element_num: i64,
+    ) -> Result<(), invalid_mm> {
+        let expected =
+            if header.format == format_type::array && header.symmetry != symmetry_type::general {
+                // Only one triangle is stored, without the diagonal if skew-symmetric.
+                let n = header.nrows as i128;
+                if header.symmetry == symmetry_type::skew_symmetric {
+                    n * (n - 1) / 2
+                } else {
+                    n * (n + 1) / 2
+                }
+            } else {
+                header.nnz as i128
+            };
+        let missing = expected - element_num as i128;
+        if missing > 0 {
+            return Err(fast_matrix_market::invalid_mm_line_54(format!(
+                "Truncated file. Expected another {missing} lines."
+            )));
+        }
+        Ok(())
     }
 
     /// Translation of `read_coordinate_body_sequential` at `fast_matrix_market/include/fast_matrix_market/read_body.hpp:412`.
@@ -5394,7 +5165,7 @@ pub mod read_body {
         let mut entries = Vec::new();
         loop {
             let chunk = chunking::get_next_chunk_line_51(instream, options)
-                .map_err(|_| fast_matrix_market::invalid_mm_line_54("I/O error".to_string()))?;
+                .map_err(chunking::read_error)?;
             if chunk.is_empty() {
                 break;
             }
@@ -5424,7 +5195,7 @@ pub mod read_body {
         let mut entries = Vec::new();
         loop {
             let chunk = chunking::get_next_chunk_line_51(instream, options)
-                .map_err(|_| fast_matrix_market::invalid_mm_line_54("I/O error".to_string()))?;
+                .map_err(chunking::read_error)?;
             if chunk.is_empty() {
                 break;
             }
@@ -5443,16 +5214,7 @@ pub mod read_body {
         options: &read_options,
     ) -> Result<Vec<(i64, i64, V)>, invalid_mm> {
         V::check_header_field(header.field)?;
-        if header.object == object_type::vector && header.symmetry != symmetry_type::general {
-            return Err(fast_matrix_market::invalid_mm_line_54(
-                "Vectors cannot have symmetry.".to_string(),
-            ));
-        }
-        if header.format == format_type::array && header.field == field_type::pattern {
-            return Err(fast_matrix_market::invalid_mm_line_54(
-                "Array matrices may not be pattern.".to_string(),
-            ));
-        }
+        validate_body_header(header)?;
 
         let threads = options.parallel_ok
             && options.num_threads != 1
@@ -5465,14 +5227,7 @@ pub mod read_body {
         } else {
             read_array_body_sequential_line_436::<V>(instream, header, options)?
         };
-        if lc.element_num < header.nnz
-            && !(header.symmetry != symmetry_type::general && header.format == format_type::array)
-        {
-            return Err(fast_matrix_market::invalid_mm_line_54(format!(
-                "Truncated file. Expected another {} lines.",
-                header.nnz - lc.element_num
-            )));
-        }
+        check_not_truncated(header, lc.element_num)?;
         Ok(entries)
     }
 
@@ -5554,6 +5309,12 @@ pub mod read_body_threads {
         options: &read_options,
     ) -> Result<(line_counts, Vec<(i64, i64, V)>), fast_matrix_market::invalid_mm> {
         V::check_header_field(header.field)?;
+        if header.format == super::types::format_type::array
+            && header.symmetry != super::types::symmetry_type::general
+        {
+            // Triangular storage has no closed-form chunk start position here.
+            return read_body::read_array_body_sequential_line_436::<V>(instream, header, options);
+        }
         let mut lc = line_counts {
             file_line: header.header_line_count,
             element_num: 0,
@@ -5571,20 +5332,21 @@ pub mod read_body_threads {
         } else {
             1
         };
-        let requested_threads = if options.num_threads < 1 {
-            std::thread::available_parallelism()
-                .map(|count| count.get())
-                .unwrap_or(1)
-        } else {
-            options.num_threads as usize
-        };
+        let requested_threads = thirdparty_task_thread_pool::effective_threads(options.num_threads);
+        let shared_header = std::sync::Arc::new(matrix_market_header {
+            comment: String::new(),
+            ..header.clone()
+        });
         let inflight_count = requested_threads.saturating_add(1).max(1);
         let mut pool = thirdparty_task_thread_pool::task_thread_pool_line_137(requested_threads);
         let mut entries = Vec::new();
 
         loop {
             while parse_futures.len() >= inflight_count {
-                match parse_futures.pop_front().unwrap().recv().unwrap() {
+                let Some(rx) = parse_futures.pop_front() else {
+                    break;
+                };
+                match thirdparty_task_thread_pool::receive(&rx) {
                     Ok((_next_lc, mut next_entries)) => {
                         if generalizing_symmetry_factor > 1 {
                             entries.reserve(next_entries.len());
@@ -5592,14 +5354,13 @@ pub mod read_body_threads {
                         entries.append(&mut next_entries);
                     }
                     Err(err) => {
-                        thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
                         return Err(err);
                     }
                 }
             }
 
             let chunk = super::chunking::get_next_chunk_line_51(instream, options)
-                .map_err(|_| fast_matrix_market::invalid_mm_line_54("I/O error".to_string()))?;
+                .map_err(super::chunking::read_error)?;
             if chunk.is_empty() {
                 break;
             }
@@ -5614,7 +5375,7 @@ pub mod read_body_threads {
             let counts = counted.counts;
             lc.file_line += counts.file_line;
             lc.element_num += counts.element_num;
-            let header_for_task = header.clone();
+            let header_for_task = std::sync::Arc::clone(&shared_header);
             let options_for_task = options.clone();
             parse_futures.push_back(thirdparty_task_thread_pool::std_future_r_submit_line_248(
                 &mut pool,
@@ -5636,8 +5397,13 @@ pub mod read_body_threads {
                             )
                         }
                     } else {
-                        let mut row = start_lc.element_num % header_for_task.nrows;
-                        let mut col = start_lc.element_num / header_for_task.nrows;
+                        // With no rows, any value is past the end.
+                        let nrows = header_for_task.nrows;
+                        let (mut row, mut col) = if nrows > 0 {
+                            (start_lc.element_num % nrows, start_lc.element_num / nrows)
+                        } else {
+                            (0, header_for_task.ncols)
+                        };
                         read_body::read_chunk_array_line_332::<V>(
                             &counted.chunk,
                             &header_for_task,
@@ -5652,7 +5418,7 @@ pub mod read_body_threads {
         }
 
         while let Some(rx) = parse_futures.pop_front() {
-            match rx.recv().unwrap() {
+            match thirdparty_task_thread_pool::receive(&rx) {
                 Ok((_next_lc, mut next_entries)) => {
                     if generalizing_symmetry_factor > 1 {
                         entries.reserve(next_entries.len());
@@ -5660,7 +5426,6 @@ pub mod read_body_threads {
                     entries.append(&mut next_entries);
                 }
                 Err(err) => {
-                    thirdparty_task_thread_pool::task_thread_pool_line_149(&mut pool);
                     return Err(err);
                 }
             }
@@ -5673,7 +5438,7 @@ pub mod read_body_threads {
 pub mod thirdparty_task_thread_pool {
     use super::Placeholder;
     use std::collections::VecDeque;
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
     use std::thread::JoinHandle;
 
     type queued_task = Box<dyn FnOnce() + Send + 'static>;
@@ -5760,24 +5525,25 @@ pub mod thirdparty_task_thread_pool {
     /// Translation of `clear_task_queue` at `fast_matrix_market/include/fast_matrix_market/thirdparty/task_thread_pool.hpp:160`.
     pub fn clear_task_queue_line_160(pool: &mut task_thread_pool) {
         pool.queued_tasks.clear();
-        let mut state = pool.shared.state.lock().unwrap();
-        state.tasks.clear();
+        // Drop the tasks after releasing the lock, as their destructors are arbitrary code.
+        let tasks = std::mem::take(&mut lock_state(&pool.shared).tasks);
         pool.shared.task_finished_cv.notify_all();
+        drop(tasks);
     }
 
     /// Translation of `get_num_queued_tasks` at `fast_matrix_market/include/fast_matrix_market/thirdparty/task_thread_pool.hpp:170`.
     pub fn get_num_queued_tasks_line_170(pool: &task_thread_pool) -> usize {
-        pool.shared.state.lock().unwrap().tasks.len()
+        lock_state(&pool.shared).tasks.len()
     }
 
     /// Translation of `get_num_running_tasks` at `fast_matrix_market/include/fast_matrix_market/thirdparty/task_thread_pool.hpp:180`.
     pub fn get_num_running_tasks_line_180(pool: &task_thread_pool) -> usize {
-        pool.shared.state.lock().unwrap().num_inflight_tasks.max(0) as usize
+        lock_state(&pool.shared).num_inflight_tasks.max(0) as usize
     }
 
     /// Translation of `get_num_tasks` at `fast_matrix_market/include/fast_matrix_market/thirdparty/task_thread_pool.hpp:190`.
     pub fn get_num_tasks_line_190(pool: &task_thread_pool) -> usize {
-        let state = pool.shared.state.lock().unwrap();
+        let state = lock_state(&pool.shared);
         state.tasks.len() + state.num_inflight_tasks.max(0) as usize
     }
 
@@ -5788,14 +5554,14 @@ pub mod thirdparty_task_thread_pool {
 
     /// Translation of `pause` at `fast_matrix_market/include/fast_matrix_market/thirdparty/task_thread_pool.hpp:210`.
     pub fn pause_line_210(pool: &mut task_thread_pool) {
-        let mut state = pool.shared.state.lock().unwrap();
+        let mut state = lock_state(&pool.shared);
         state.pool_paused = true;
         pool.pool_paused = true;
     }
 
     /// Translation of `unpause` at `fast_matrix_market/include/fast_matrix_market/thirdparty/task_thread_pool.hpp:218`.
     pub fn unpause_line_218(pool: &mut task_thread_pool) {
-        let mut state = pool.shared.state.lock().unwrap();
+        let mut state = lock_state(&pool.shared);
         state.pool_paused = false;
         pool.pool_paused = false;
         pool.shared.task_cv.notify_all();
@@ -5803,7 +5569,7 @@ pub mod thirdparty_task_thread_pool {
 
     /// Translation of `is_paused` at `fast_matrix_market/include/fast_matrix_market/thirdparty/task_thread_pool.hpp:229`.
     pub fn is_paused_line_229(pool: &task_thread_pool) -> bool {
-        pool.shared.state.lock().unwrap().pool_paused
+        lock_state(&pool.shared).pool_paused
     }
 
     /// Translation of `std::future<R> submit` at `fast_matrix_market/include/fast_matrix_market/thirdparty/task_thread_pool.hpp:248`.
@@ -5827,9 +5593,18 @@ pub mod thirdparty_task_thread_pool {
     where
         F: FnOnce() + Send + 'static,
     {
-        let task = Box::new(func);
-        let mut state = pool.shared.state.lock().unwrap();
-        state.tasks.push_back(task);
+        let mut state = lock_state(&pool.shared);
+        if !state.pool_running {
+            // Dropping the task disconnects its receiver, rather than leaving a waiter hanging.
+            return;
+        }
+        if pool.worker_handles.is_empty() {
+            // No worker thread could be started.
+            drop(state);
+            run_task(Box::new(func));
+            return;
+        }
+        state.tasks.push_back(Box::new(func));
         pool.shared.task_cv.notify_one();
     }
 
@@ -5843,19 +5618,19 @@ pub mod thirdparty_task_thread_pool {
 
     /// Translation of `wait_for_queued_tasks` at `fast_matrix_market/include/fast_matrix_market/thirdparty/task_thread_pool.hpp:281`.
     pub fn wait_for_queued_tasks_line_281(pool: &mut task_thread_pool) {
-        let mut state = pool.shared.state.lock().unwrap();
+        let mut state = lock_state(&pool.shared);
         state.notify_task_finish = true;
         state = pool
             .shared
             .task_finished_cv
             .wait_while(state, |state| !state.tasks.is_empty())
-            .unwrap();
+            .unwrap_or_else(PoisonError::into_inner);
         state.notify_task_finish = false;
     }
 
     /// Translation of `wait_for_tasks` at `fast_matrix_market/include/fast_matrix_market/thirdparty/task_thread_pool.hpp:291`.
     pub fn wait_for_tasks_line_291(pool: &mut task_thread_pool) {
-        let mut state = pool.shared.state.lock().unwrap();
+        let mut state = lock_state(&pool.shared);
         state.notify_task_finish = true;
         state = pool
             .shared
@@ -5863,100 +5638,125 @@ pub mod thirdparty_task_thread_pool {
             .wait_while(state, |state| {
                 !state.tasks.is_empty() || state.num_inflight_tasks != 0
             })
-            .unwrap();
+            .unwrap_or_else(PoisonError::into_inner);
         state.notify_task_finish = false;
     }
 
     /// Translation of `worker_main` at `fast_matrix_market/include/fast_matrix_market/thirdparty/task_thread_pool.hpp:303`.
     pub fn worker_main_line_303(pool: &mut task_thread_pool) {
         let shared = pool.shared.clone();
-        loop {
-            let task = {
-                let mut state = shared.state.lock().unwrap();
-                state = shared
-                    .task_cv
-                    .wait_while(state, |state| {
-                        state.pool_running && (state.pool_paused || state.tasks.is_empty())
-                    })
-                    .unwrap();
-                if !state.pool_running {
-                    break;
-                }
-                let task = state.tasks.pop_front();
-                if task.is_some() {
-                    state.num_inflight_tasks += 1;
-                    if state.notify_task_finish {
-                        shared.task_finished_cv.notify_all();
-                    }
-                }
-                task
-            };
+        worker_loop(&shared);
+    }
 
-            if let Some(task) = task {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
-                let mut state = shared.state.lock().unwrap();
-                state.num_inflight_tasks -= 1;
-                if state.notify_task_finish {
-                    shared.task_finished_cv.notify_all();
-                }
+    fn worker_loop(shared: &task_thread_pool_shared) {
+        loop {
+            let mut state = shared
+                .task_cv
+                .wait_while(lock_state(shared), |state| {
+                    state.pool_running && (state.pool_paused || state.tasks.is_empty())
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            if !state.pool_running {
+                break;
             }
+            let Some(task) = state.tasks.pop_front() else {
+                continue;
+            };
+            state.num_inflight_tasks += 1;
+            if state.notify_task_finish {
+                shared.task_finished_cv.notify_all();
+            }
+            drop(state);
+
+            run_task(task);
+
+            let mut state = lock_state(shared);
+            state.num_inflight_tasks -= 1;
+            if state.notify_task_finish {
+                shared.task_finished_cv.notify_all();
+            }
+        }
+    }
+
+    /// Run a task, containing any panic. The submitter sees a disconnected receiver.
+    fn run_task(task: queued_task) {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
+            // The payload's own destructor could panic, which would kill the worker.
+            std::mem::forget(payload);
+        }
+    }
+
+    fn lock_state(shared: &task_thread_pool_shared) -> MutexGuard<'_, task_thread_pool_state> {
+        shared.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn available_threads() -> usize {
+        std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+    }
+
+    fn max_threads() -> usize {
+        available_threads().saturating_mul(4).max(64)
+    }
+
+    /// Resolve a `num_threads` option: less than one means all cores, and excessive values are
+    /// capped so that they cannot exhaust system resources.
+    pub(crate) fn effective_threads(requested: i64) -> usize {
+        if requested < 1 {
+            available_threads()
+        } else {
+            usize::try_from(requested)
+                .unwrap_or(usize::MAX)
+                .min(max_threads())
+        }
+    }
+
+    /// Wait for a task's result. A task that panicked or was dropped is an error.
+    pub(crate) fn receive<R>(
+        rx: &std::sync::mpsc::Receiver<Result<R, super::fast_matrix_market::invalid_mm>>,
+    ) -> Result<R, super::fast_matrix_market::invalid_mm> {
+        rx.recv().unwrap_or_else(|_| {
+            Err(super::fast_matrix_market::invalid_mm_line_54(
+                "Internal error: worker task failed".to_string(),
+            ))
+        })
+    }
+
+    impl Drop for task_thread_pool {
+        /// Discards queued tasks, then waits for running ones.
+        fn drop(&mut self) {
+            stop_all_threads_line_356(self);
         }
     }
 
     /// Translation of `start_threads` at `fast_matrix_market/include/fast_matrix_market/thirdparty/task_thread_pool.hpp:345`.
     pub fn start_threads_line_345(pool: &mut task_thread_pool, num_threads: usize) {
         let count = if num_threads < 1 {
-            std::thread::available_parallelism()
-                .map(|count| count.get())
-                .unwrap_or(1)
+            available_threads()
         } else {
-            num_threads
+            num_threads.min(max_threads())
         };
-        pool.threads = vec![Placeholder; count];
         for _ in 0..count {
             let shared = pool.shared.clone();
-            pool.worker_handles.push(std::thread::spawn(move || loop {
-                let task = {
-                    let mut state = shared.state.lock().unwrap();
-                    state = shared
-                        .task_cv
-                        .wait_while(state, |state| {
-                            state.pool_running && (state.pool_paused || state.tasks.is_empty())
-                        })
-                        .unwrap();
-                    if !state.pool_running {
-                        break;
-                    }
-                    let task = state.tasks.pop_front();
-                    if task.is_some() {
-                        state.num_inflight_tasks += 1;
-                        if state.notify_task_finish {
-                            shared.task_finished_cv.notify_all();
-                        }
-                    }
-                    task
-                };
-
-                if let Some(task) = task {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
-                    let mut state = shared.state.lock().unwrap();
-                    state.num_inflight_tasks -= 1;
-                    if state.notify_task_finish {
-                        shared.task_finished_cv.notify_all();
-                    }
-                }
-            }));
+            match std::thread::Builder::new().spawn(move || worker_loop(&shared)) {
+                Ok(handle) => pool.worker_handles.push(handle),
+                Err(_) => break,
+            }
         }
+        pool.threads = vec![Placeholder; pool.worker_handles.len()];
     }
 
     /// Translation of `stop_all_threads` at `fast_matrix_market/include/fast_matrix_market/thirdparty/task_thread_pool.hpp:356`.
     pub fn stop_all_threads_line_356(pool: &mut task_thread_pool) {
         pool.pool_running = false;
         {
-            let mut state = pool.shared.state.lock().unwrap();
+            let mut state = lock_state(&pool.shared);
             state.pool_running = false;
             pool.shared.task_cv.notify_all();
         }
+        // Tasks that never ran are dropped, which disconnects their receivers.
+        clear_task_queue_line_160(pool);
         for handle in pool.worker_handles.drain(..) {
             let _ = handle.join();
         }

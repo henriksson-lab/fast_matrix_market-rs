@@ -13,7 +13,6 @@ tests/fixtures/upstream/python/tests/matrices/matrix_array_real_general.mtx
 tests/fixtures/upstream/python/tests/matrices/matrix_array_integer_general.mtx
 tests/fixtures/upstream/python/tests/matrices/matrix_array_complex_general.mtx
 tests/fixtures/upstream/python/tests/matrices/matrix_coordinate_real_symmetric.mtx
-tests/fixtures/upstream/python/tests/matrices/matrix_coordinate_real_skew-symmetric.mtx
 tests/fixtures/upstream/python/tests/matrices/matrix_coordinate_complex_hermitian.mtx
 tests/fixtures/upstream/tests/matrices/symmetry/coordinate_symmetric_row_general.mtx
 tests/fixtures/upstream/tests/matrices/symmetry/coordinate_skew_symmetric_row_general.mtx

@@ -404,9 +404,18 @@ fn python_symmetry_coordinate_fixtures_generalize_like_app_api() {
     let mut skew = Cursor::new(include_str!(
         "fixtures/upstream/python/tests/matrices/matrix_coordinate_real_skew-symmetric.mtx"
     ));
+    // Has a diagonal entry, which the Matrix Market standard does not allow.
+    let err = read_matrix_market_triplet_line_126::<f64>(&mut skew, &read_opts()).unwrap_err();
+    assert_eq!(
+        err.msg,
+        "Line 6: Skew-symmetric matrices may not list diagonal entries."
+    );
+    let mut skew = Cursor::new(
+        "%%MatrixMarket matrix coordinate real skew-symmetric\n3 3 2\n3 1 10\n3 2 20\n",
+    );
     let (_nrows, _ncols, rows, cols, values) =
         read_matrix_market_triplet_line_126::<f64>(&mut skew, &read_opts()).unwrap();
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 4);
     assert!(rows
         .iter()
         .zip(&cols)
@@ -417,11 +426,6 @@ fn python_symmetry_coordinate_fixtures_generalize_like_app_api() {
         .zip(&cols)
         .zip(&values)
         .any(|((&row, &col), &value)| (row, col, value) == (1, 2, -20.0)));
-    assert!(rows
-        .iter()
-        .zip(&cols)
-        .zip(&values)
-        .any(|((&row, &col), &value)| (row, col, value) == (2, 2, 30.0)));
 
     let mut pattern = Cursor::new(include_str!(
         "fixtures/upstream/python/tests/matrices/matrix_coordinate_pattern_symmetric.mtx"

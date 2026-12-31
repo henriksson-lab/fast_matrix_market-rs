@@ -183,10 +183,7 @@ fn read_real_or_complex_accepts_template_values() {
         read_real_or_complex_line_193::<f64>(&["2.5"], &header, &options()).unwrap(),
         2.5
     );
-    assert_eq!(
-        read_real_or_complex_line_193::<f64>(&["2.5abc"], &header, &options()).unwrap(),
-        2.5
-    );
+    assert!(read_real_or_complex_line_193::<f64>(&["2.5abc"], &header, &options()).is_err());
     assert_eq!(
         read_real_or_complex_line_193::<(f64, f64)>(&["2.5"], &header, &options()).unwrap(),
         (2.5, 0.0)

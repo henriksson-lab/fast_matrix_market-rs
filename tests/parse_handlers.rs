@@ -72,8 +72,8 @@ fn calling_and_doublet_handlers_accept_template_values() {
 #[test]
 fn dense_handlers_add_values_with_storage_order() {
     let mut dense2d = ph::dense_2d_call_adding_parse_handler_line_229(2, 3);
-    ph::handle_line_231(&mut dense2d, 1, 2, vec![1.5]);
-    ph::handle_line_231(&mut dense2d, 1, 2, vec![2.5]);
+    ph::handle_line_231(&mut dense2d, 1, 2, vec![1.5]).unwrap();
+    ph::handle_line_231(&mut dense2d, 1, 2, vec![2.5]).unwrap();
     assert_eq!(dense2d.values[5], vec![4.0]);
     assert_eq!(
         ph::get_chunk_handler_line_235(&dense2d, 100).values[5],
@@ -86,7 +86,7 @@ fn dense_handlers_add_values_with_storage_order() {
         2,
         3,
     );
-    ph::handle_line_256(&mut dense, 1, 2, vec![7.0]);
+    ph::handle_line_256(&mut dense, 1, 2, vec![7.0]).unwrap();
     assert_eq!(dense.values[5], vec![7.0]);
     assert_eq!(
         ph::get_chunk_handler_line_266(&dense, 100).values[5],
@@ -97,8 +97,8 @@ fn dense_handlers_add_values_with_storage_order() {
 #[test]
 fn dense_handlers_accept_template_values() {
     let mut dense2d = ph::dense_2d_call_adding_parse_handler_line_229::<f64>(2, 3);
-    ph::handle_line_231(&mut dense2d, 1, 2, 1.5);
-    ph::handle_line_231(&mut dense2d, 1, 2, 2.5);
+    ph::handle_line_231(&mut dense2d, 1, 2, 1.5).unwrap();
+    ph::handle_line_231(&mut dense2d, 1, 2, 2.5).unwrap();
     assert_eq!(dense2d.values[5], 4.0);
 
     let mut dense = ph::dense_adding_parse_handler_line_253(
@@ -107,8 +107,8 @@ fn dense_handlers_accept_template_values() {
         2,
         3,
     );
-    ph::handle_line_256(&mut dense, 1, 2, (7.0, -1.0));
-    ph::handle_line_256(&mut dense, 1, 2, (0.5, -2.0));
+    ph::handle_line_256(&mut dense, 1, 2, (7.0, -1.0)).unwrap();
+    ph::handle_line_256(&mut dense, 1, 2, (0.5, -2.0)).unwrap();
     assert_eq!(dense.values[5], (7.5, -3.0));
 }
 

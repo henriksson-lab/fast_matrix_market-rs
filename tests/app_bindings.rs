@@ -117,8 +117,7 @@ fn array_binding_reads_typed_dense_values() {
 
 #[test]
 fn array_binding_specialized_reader_uses_shared_float_parser() {
-    let mut input =
-        Cursor::new("%%MatrixMarket matrix array real general\n1 2\n2.5suffix\n1e9999\n");
+    let mut input = Cursor::new("%%MatrixMarket matrix array real general\n1 2\n2.5\n1e9999\n");
     let (nrows, ncols, values) =
         read_matrix_market_array_line_66::<f64>(&mut input, storage_order::row_major, &read_opts())
             .unwrap();
@@ -151,8 +150,7 @@ fn triplet_binding_reads_coordinate_fixture() {
 
 #[test]
 fn triplet_binding_fast_reader_uses_shared_parsers() {
-    let mut input =
-        Cursor::new("%%MatrixMarket matrix coordinate real general\n2 2 1\n+1 2 2.5suffix\n");
+    let mut input = Cursor::new("%%MatrixMarket matrix coordinate real general\n2 2 1\n+1 2 2.5\n");
     let (nrows, ncols, rows, cols, values) =
         read_matrix_market_triplet_line_126::<f64>(&mut input, &read_opts()).unwrap();
 
@@ -167,6 +165,27 @@ fn triplet_binding_fast_reader_uses_shared_parsers() {
         Cursor::new("%%MatrixMarket matrix coordinate real general\n1 1 1\n1 1 1e9999\n");
     let err = read_matrix_market_triplet_line_126::<f64>(&mut input, &options).unwrap_err();
     assert_eq!(err.msg, "Line 3: Floating-point value out of range.");
+}
+
+#[test]
+fn binding_readers_reject_partial_values() {
+    for body in [
+        "array real general\n1 1\n2.5suffix\n",
+        "coordinate real general\n2 2 1\n1 2 2.5suffix\n",
+    ] {
+        let body = format!("%%MatrixMarket matrix {body}");
+        let msg = "Line 3: Invalid floating-point value.";
+        let err = read_matrix_market_triplet_line_126::<f64>(&mut body.as_bytes(), &read_opts())
+            .unwrap_err();
+        assert_eq!(err.msg, msg);
+        let err = read_matrix_market_array_line_66::<f64>(
+            &mut body.as_bytes(),
+            storage_order::row_major,
+            &read_opts(),
+        )
+        .unwrap_err();
+        assert_eq!(err.msg, msg);
+    }
 }
 
 #[test]

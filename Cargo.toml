@@ -1,6 +1,6 @@
 [package]
 name = "fast_matrix_market-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "BSD-2-Clause"
 description = "Partial Rust translation of the fast_matrix_market Matrix Market I/O library"
@@ -14,6 +14,8 @@ include = [
     "/CITATION.cff",
     "/LICENSE.txt",
     "/README.md",
+    "/DEVIATIONS.md",
+    "/UPSTREAM_BUGS.md",
     "/src/**",
     "/tests/*.rs",
     "/tests/fixtures/upstream/tests/matrices/2col_array.mtx",
