@@ -1,54 +1,138 @@
-# Deviations from upstream
+# Deviations from upstream fast_matrix_market
+
+- Format: 1
+- Upstream: fast_matrix_market 1.7.7, commit b6172c96ef73d16b2c10917373bacec1a7583a31
+- Audited: 2026-12-30, unknown rounds
+- Not covered: unknown
 
 Known behavior differences from the original C++ `fast_matrix_market` at commit `b6172c96ef73`.
 See also [UPSTREAM_BUGS.md](UPSTREAM_BUGS.md), whose bugs are all avoided here.
 
 ## Stricter than upstream
 
-Rules of the Matrix Market standard ([NISTIR 5935](https://math.nist.gov/MatrixMarket/reports/MMformat.ps)) that upstream does not check. Readers and writers both enforce them:
+The first ones are rules of the Matrix Market standard ([NISTIR 5935](https://math.nist.gov/MatrixMarket/reports/MMformat.ps)) that upstream does not check. Readers and writers both enforce them.
 
-* Coordinate files with symmetry may only list entries on or below the diagonal, and skew-symmetric ones only below it.
-  Upstream's own `matrix_coordinate_real_skew-symmetric.mtx` test file breaks this rule and is rejected.
-* Hermitian matrices must be complex, and pattern matrices may not be skew-symmetric.
-* Values in `integer` files must be integers.
-* Data lines are limited to 1024 characters. Comments may be longer.
-* Matrices with symmetry must be square.
-* Array files with symmetry must contain the whole triangle.
+### FMM-D001: Coordinate files with symmetry may only list one triangle
+- Reason: safety
+- Output: content
+- Upstream: accepts any entry
+- Here: an error for entries above the diagonal, and for skew-symmetric ones also on it
 
-Other checks:
+Upstream's own `matrix_coordinate_real_skew-symmetric.mtx` test file breaks this rule and is rejected.
 
-* Values must be entirely numeric: `1.5abc` is an error. Extra fields after the value are still ignored, as upstream.
-* A missing value is always an error, never taken from the next line.
-* Sizes that overflow or cannot be allocated are errors.
-* A negative element count in a vector header is a parse error, rather than a failed allocation.
-* Writers reject indices outside the matrix, and CSC/CSR pointers that do not match the matrix dimensions and index count.
-  Values must match the header's field type. Everything is validated before anything is written.
+### FMM-D002: Hermitian matrices must be complex, and pattern matrices may not be skew-symmetric
+- Reason: safety
+- Output: none
+- Upstream: not checked
+- Here: an error
+
+### FMM-D003: Values in `integer` files must be integers
+- Reason: safety
+- Output: none
+- Upstream: not checked
+- Here: an error
+
+### FMM-D004: Data lines are limited to 1024 characters
+- Reason: safety
+- Output: none
+- Upstream: no limit
+- Here: an error for longer ones
+
+Comments may be longer.
+
+### FMM-D005: A negative element count in a vector header is a parse error
+- Reason: safety
+- Output: none
+- Upstream: a failed allocation
+- Here: a parse error
+
+### FMM-D006: Writers check everything before writing anything
+- Reason: safety
+- Output: none
+- Upstream: does not check
+- Here: rejects indices outside the matrix, and values that do not match the header's field type
 
 ## More lenient than upstream
 
-* Invalid UTF-8 is replaced, so it is accepted in comments. It is an error in numbers.
-* Writer chunk sizes below 1 act as 1, and negative read chunk sizes as 0.
-* A negative `num_threads` means all cores. Large values are capped at four times the core count, or 64 if greater.
-* `ThrowOutOfRange` rejects overflow only. Values that underflow are read as the nearest representable number.
+### FMM-D007: Invalid UTF-8 is accepted in comments
+- Reason: feature
+- Output: none
+- Upstream: unknown
+- Here: replaced; it is an error in numbers
+
+### FMM-D008: `ThrowOutOfRange` rejects overflow only
+- Reason: feature
+- Output: content
+- Upstream: rejects underflow too
+- Here: values that underflow are read as the nearest representable number
 
 ## Different results
 
-* `generalize_coordinate_diagnonal_values` has no effect: diagonal elements are never repeated or padded with a zero.
-  Upstream does so in triplet reads with `generalize_symmetry_app = false`.
-* Exponents are written without zero padding: `1.5e-5`, not `1.5e-05`.
-* The default precision writes the shortest exact decimal without an exponent, so very large or small values are long.
-* Written precision is capped at 400 significant digits, which keeps lines within the standard's length limit.
-* More errors carry a line number, and some messages differ.
+### FMM-D009: `generalize_coordinate_diagnonal_values` has no effect
+- Reason: unsupported
+- Output: content
+- Upstream: repeats diagonal elements, or pads them with a zero, in triplet reads with `generalize_symmetry_app = false`
+- Here: diagonal elements are never repeated or padded with a zero
 
-## Where the standard is silent or exceeded
+### FMM-D010: Exponents are written without zero padding
+- Reason: api
+- Output: formatting
+- Upstream: `1.5e-05`
+- Here: `1.5e-5`
 
-* The standard does not define repeated coordinates. Dense reads sum them, as upstream. Triplet reads keep each one.
-* As upstream, `inf` and `nan` values, `vector` objects, and the `double` and `unsigned-integer` fields are accepted.
+### FMM-D011: The default precision writes no exponent
+- Reason: api
+- Output: formatting
+- Upstream: may write one
+- Here: the shortest exact decimal without an exponent, so very large or small values are long
+
+### FMM-D012: Written precision is capped at 400 significant digits
+- Reason: safety
+- Output: formatting
+- Upstream: no cap
+- Here: capped, which keeps lines within the standard's length limit
+
+### FMM-D013: More errors carry a line number, and some messages differ
+- Reason: feature
+- Output: none
+- Upstream: its own messages
+- Here: more line numbers
 
 ## API and implementation
 
-* Function names carry the upstream source line, such as `read_matrix_market_triplet_line_126`.
-* Errors are returned as `Result` instead of thrown.
-* Writers take `Vec`s, run on one thread, and build the whole body in memory before writing it.
-* Threaded triplet reads use scoped threads and disjoint slices instead of the thread pool. The crate has no `unsafe` code.
-* Bindings for Blaze, Eigen, CXSparse, GraphBLAS and Armadillo are not included.
+### FMM-D014: Function names carry the upstream source line
+- Reason: api
+- Output: none
+- Upstream: no such names
+- Here: such as `read_matrix_market_triplet_line_126`
+
+### FMM-D015: Errors are returned as `Result`
+- Reason: api
+- Output: none
+- Upstream: thrown
+- Here: returned
+
+### FMM-D016: Writers run on one thread and in memory
+- Reason: api
+- Output: none
+- Upstream: writes in chunks, and can use several threads
+- Here: takes `Vec`s, and builds the whole body in memory before writing it
+
+### FMM-D017: Threaded triplet reads use scoped threads
+- Reason: safety
+- Output: none
+- Upstream: a thread pool
+- Here: scoped threads and disjoint slices; the crate has no `unsafe` code
+
+### FMM-D018: Bindings for other libraries are not included
+- Reason: unsupported
+- Output: none
+- Upstream: has bindings for Blaze, Eigen, CXSparse, GraphBLAS and Armadillo
+- Here: none
+
+## Same as upstream
+
+Where the standard is silent or exceeded:
+
+* The standard does not define repeated coordinates. Dense reads sum them, as upstream. Triplet reads keep each one.
+* As upstream, `inf` and `nan` values, `vector` objects, and the `double` and `unsigned-integer` fields are accepted.
