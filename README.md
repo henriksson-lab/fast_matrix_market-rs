@@ -13,6 +13,8 @@ Out of scope:
 
 * Direct bindings for Blaze, Eigen, CXSparse, GraphBLAS, and Armadillo. Get in touch if these are needed
 
+The option `generalize_coordinate_diagnonal_values` is accepted but has no effect (FMM-D009).
+
 See [DEVIATIONS.md](DEVIATIONS.md) for behavior differences from the original, and [UPSTREAM_BUGS.md](UPSTREAM_BUGS.md) for bugs found in it.
 
 Example sparse coordinate read:
